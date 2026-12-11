@@ -201,6 +201,13 @@ pct exec "${CT_ID}" -- bash -c \
   "cp /opt/gwless/config.yaml.example /opt/gwless/config.yaml && chmod 600 /opt/gwless/config.yaml" \
   || die "config.yaml.example not found."
 
+# ── Create the dashboard login ────────────────────────────────────────────────
+info "Creating the dashboard login..."
+pct exec "${CT_ID}" -- bash -c "cd /opt/gwless && python3 -m backend.reset_password --if-unset >/dev/null" \
+  || die "Could not create the dashboard login."
+DASH_USER=$(pct exec "${CT_ID}" -- sed -n 's/^username: //p' /opt/gwless/initial-admin-password)
+DASH_PASS=$(pct exec "${CT_ID}" -- sed -n 's/^password: //p' /opt/gwless/initial-admin-password)
+
 # ── Install systemd service ───────────────────────────────────────────────────
 info "Installing systemd service..."
 pct exec "${CT_ID}" -- cp /opt/gwless/gwless.service /etc/systemd/system/gwless.service
@@ -229,14 +236,18 @@ echo -e "${GREEN}  ╔═══════════════════�
 echo -e "${GREEN}  ║${BOLD}   Gwless installed successfully!                         ${GREEN}║${NC}"
 echo -e "${GREEN}  ╠══════════════════════════════════════════════════════════╣${NC}"
 echo -e "${GREEN}  ║                                                          ║${NC}"
-echo -e "${GREEN}  ║${NC}   Dashboard : ${BOLD}http://${CONTAINER_IP}:8080${NC}$(printf '%*s' $((38 - ${#CONTAINER_IP})) '')${GREEN}║${NC}"
-echo -e "${GREEN}  ║${NC}   SSH       : ${BOLD}ssh root@${CONTAINER_IP}${NC}$(printf '%*s' $((42 - ${#CONTAINER_IP})) '')${GREEN}║${NC}"
-echo -e "${GREEN}  ║${NC}   Password  : ${BOLD}${ROOT_PASS}${NC}$(printf '%*s' $((56 - ${#ROOT_PASS})) '')${GREEN}║${NC}"
+echo -e "${GREEN}  ║${NC}   Dashboard : ${BOLD}http://${CONTAINER_IP}:8080${NC}$(printf '%*s' $((31 - ${#CONTAINER_IP})) '')${GREEN}║${NC}"
+echo -e "${GREEN}  ║${NC}   SSH       : ${BOLD}ssh root@${CONTAINER_IP}${NC}$(printf '%*s' $((34 - ${#CONTAINER_IP})) '')${GREEN}║${NC}"
+echo -e "${GREEN}  ║${NC}   Root pass : ${BOLD}${ROOT_PASS}${NC}$(printf '%*s' $((43 - ${#ROOT_PASS})) '')${GREEN}║${NC}"
 echo -e "${GREEN}  ║                                                          ║${NC}"
-echo -e "${GREEN}  ║${NC}   Open Settings in the dashboard to configure          ${GREEN}║${NC}"
-echo -e "${GREEN}  ║${NC}   Sophos and UniFi credentials.                        ${GREEN}║${NC}"
+echo -e "${GREEN}  ║${NC}   Web login : ${BOLD}${DASH_USER}${NC}$(printf '%*s' $((43 - ${#DASH_USER})) '')${GREEN}║${NC}"
+echo -e "${GREEN}  ║${NC}   Web pass  : ${BOLD}${DASH_PASS}${NC}$(printf '%*s' $((43 - ${#DASH_PASS})) '')${GREEN}║${NC}"
+echo -e "${GREEN}  ║                                                          ║${NC}"
+echo -e "${GREEN}  ║${NC}   Open Settings in the dashboard to configure            ${GREEN}║${NC}"
+echo -e "${GREEN}  ║${NC}   Sophos and UniFi credentials.                          ${GREEN}║${NC}"
 echo -e "${GREEN}  ║                                                          ║${NC}"
 echo -e "${GREEN}  ╚══════════════════════════════════════════════════════════╝${NC}"
 echo ""
-warn "Save the password above — it will not be shown again."
+warn "Save the passwords above. The dashboard password is also in /opt/gwless/initial-admin-password"
+warn "until you change it; locked out later? pct exec ${CT_ID} -- bash /opt/gwless/reset-password.sh"
 echo ""

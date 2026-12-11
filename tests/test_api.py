@@ -17,7 +17,13 @@ history.DB_PATH = Path(tempfile.mkdtemp(prefix="gwless-test-")) / "history.db"
 import backend.main as main  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
+import backend.auth as auth  # noqa: E402
+
+PASSWORD = "correct horse"
 _BASE_CONFIG = copy.deepcopy(main.CONFIG)
+_BASE_CONFIG["app"].update(auth_username="admin", auth_password_hash=auth.hash_password(PASSWORD),
+                           session_key=auth.new_session_key())
+CSRF = {"X-Gwless-Request": "1"}
 
 SERVERS = [{"name": "WIFI", "vlan": 91, "gateway": "10.2.91.1", "subnet": "255.255.255.0",
             "range_start": "10.2.91.101", "range_end": "10.2.91.200"}]
@@ -34,12 +40,14 @@ def client(tmp_path, monkeypatch):
     history.init_db()
     main.CONFIG.clear()
     main.CONFIG.update(copy.deepcopy(_BASE_CONFIG))
-    main._sessions.clear()
+    main._login_throttle.clear()
     main._cache_leases.set([{"mac": "aa:aa:aa:aa:aa:01", "ip": "10.2.91.150", "hostname": "laptop"}])
     main._cache_sophos_cfg.set({"servers": SERVERS, "static_entries": []})
     main._cache_unifi.set({"clients": [{"mac": "aa:aa:aa:aa:aa:01", "ip": "10.2.91.150"}],
                            "ap_map": {}})
-    yield TestClient(main.app)
+    c = TestClient(main.app, headers=CSRF)
+    assert c.post("/api/auth/login", json={"username": "admin", "password": PASSWORD}).status_code == 200
+    yield c
     history._db.close()
     history._db = None
 
@@ -93,16 +101,16 @@ def test_api_secret_guards_writes_but_not_reads(client):
 
 
 def test_login_flow(client):
-    main.CONFIG["app"].update(auth_enabled=True, auth_username="admin", auth_password="pw")
-    assert client.get("/api/clients").status_code == 401
-    assert client.get("/").status_code == 200
-    assert client.post("/api/auth/login", json={"username": "admin", "password": "no"}).status_code == 401
-    r = client.post("/api/auth/login", json={"username": "admin", "password": "pw"})
+    anon = TestClient(main.app, headers=CSRF)
+    assert anon.get("/api/clients").status_code == 401
+    assert anon.get("/").status_code == 200
+    assert anon.post("/api/auth/login", json={"username": "admin", "password": "no"}).status_code == 401
+    r = anon.post("/api/auth/login", json={"username": "admin", "password": PASSWORD})
     assert "httponly" in r.headers["set-cookie"].lower()
     assert "samesite=strict" in r.headers["set-cookie"].lower()
-    assert client.get("/api/clients").status_code == 200
-    client.post("/api/auth/logout")
-    assert client.get("/api/clients").status_code == 401
+    assert anon.get("/api/clients").status_code == 200
+    anon.post("/api/auth/logout")
+    assert anon.get("/api/clients").status_code == 401
 
 
 def test_backup_restore_round_trip(client):

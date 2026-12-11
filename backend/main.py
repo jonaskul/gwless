@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import copy
+import hmac
 import io
 import ipaddress
 import json
@@ -22,10 +23,11 @@ from typing import Any, Optional
 
 import yaml
 from fastapi import Body, Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, field_validator
 
+from . import auth
 from .cache import TTLCache
 from . import history
 from .history import init_db, record_seen, get_device, get_recent_events, set_custom_name, get_all_custom_names
@@ -103,9 +105,29 @@ CONFIG.setdefault("unifi", {
     "host": "", "port": 443, "username": "", "password": "",
     "site": "default", "verify_ssl": False, "poll_interval": 30,
 })
-CONFIG.setdefault("app", {"port": 8080, "log_level": "info", "oui_update_on_start": True,
-                          "secret": "", "auth_enabled": False, "auth_username": "", "auth_password": ""})
+CONFIG.setdefault("app", {"port": 8080, "log_level": "info", "oui_update_on_start": True, "secret": ""})
 CONFIG.setdefault("syslog", {"enabled": False, "port": 514, "bind_host": "0.0.0.0"})
+
+
+def _ensure_login() -> None:
+    """The dashboard always requires a login: make sure one exists.
+
+    A new install (or an upgrade from a version where login was off) gets a
+    random password, written to initial-admin-password next to config.yaml.
+    """
+    changed, created = auth.ensure_credentials(CONFIG)
+    path = _config_path()
+    if not path.exists():
+        return  # no config on disk (tests, dev runs): keep it in memory only
+    if changed:
+        _save_config(CONFIG)
+    if created:
+        f = auth.write_initial_password(path.parent, CONFIG["app"]["auth_username"], created)
+        logger.warning("Created the dashboard login %r; its password is in %s",
+                       CONFIG["app"]["auth_username"], f)
+
+
+_ensure_login()
 
 # ---------------------------------------------------------------------------
 # Caches
@@ -340,45 +362,47 @@ class _SecurityHeadersMiddleware(BaseHTTPMiddleware):
 app.add_middleware(_SecurityHeadersMiddleware)
 
 # ---------------------------------------------------------------------------
-# Session-based login auth (optional — enabled via config)
+# Login (always on) and CSRF protection
 # ---------------------------------------------------------------------------
 
-_SESSION_COOKIE   = "gwless_sid"
-_SESSION_LIFETIME = 86400  # 24 h
-_sessions: dict[str, float] = {}   # token → expiry timestamp
+_AUTH_EXEMPT = {"/api/auth/login", "/api/auth/status", "/api/auth/logout",
+                "/api/version", "/api/update/info"}
+_SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+# Every state-changing API call must carry this header. A page on another site
+# can make the browser send a plain form post here, but it cannot add a custom
+# header without a CORS preflight, which this app never answers.
+CSRF_HEADER = "X-Gwless-Request"
+_login_throttle = auth.LoginThrottle()
 
-_AUTH_EXEMPT = {"/api/auth/login", "/api/auth/status", "/api/auth/logout"}
+
+def _session_key() -> str:
+    return CONFIG.get("app", {}).get("session_key", "")
 
 
-def _auth_enabled() -> bool:
-    return bool(CONFIG.get("app", {}).get("auth_enabled", False))
-
-
-def _valid_session(token: str | None) -> bool:
-    if not token:
-        return False
-    exp = _sessions.get(token)
-    if not exp:
-        return False
-    if time.time() > exp:
-        del _sessions[token]
-        return False
-    # Slide the expiry window on activity
-    _sessions[token] = time.time() + _SESSION_LIFETIME
-    return True
+def _set_session_cookie(resp: Response) -> None:
+    resp.set_cookie(auth.SESSION_COOKIE, auth.make_token(_session_key()), httponly=True,
+                    samesite="strict", max_age=auth.SESSION_LIFETIME, path="/")
 
 
 class _AuthMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request: StarletteRequest, call_next):
         path = request.url.path
-        # Only guard /api/* routes; static files must load to render the login page
-        if path.startswith("/api/") and path not in _AUTH_EXEMPT:
-            if _auth_enabled():
-                token = request.cookies.get(_SESSION_COOKIE)
-                if not _valid_session(token):
-                    from fastapi.responses import JSONResponse
-                    return JSONResponse({"detail": "Not authenticated"}, status_code=401)
-        return await call_next(request)
+        # Only /api/* is guarded: the page itself must load to show the login form.
+        if not path.startswith("/api/"):
+            return await call_next(request)
+        if request.method not in _SAFE_METHODS and request.headers.get(CSRF_HEADER) != "1":
+            return JSONResponse({"detail": f"Missing {CSRF_HEADER} header"}, status_code=403)
+        if path in _AUTH_EXEMPT:
+            return await call_next(request)
+        issued = auth.check_token(_session_key(), request.cookies.get(auth.SESSION_COOKIE))
+        if issued is None:
+            return JSONResponse({"detail": "Not authenticated"}, status_code=401)
+        response = await call_next(request)
+        # Sliding session: hand out a fresh cookie once the current one is an hour old.
+        if (time.time() - issued > auth.SESSION_REFRESH_AFTER
+                and auth.SESSION_COOKIE not in response.headers.get("set-cookie", "")):
+            _set_session_cookie(response)
+        return response
 
 
 app.add_middleware(_AuthMiddleware)
@@ -391,41 +415,48 @@ def _require_secret(x_gwless_secret: Optional[str] = Header(None)) -> None:
     """FastAPI dependency: enforce X-Gwless-Secret when app.secret is configured."""
     secret = CONFIG.get("app", {}).get("secret", "")
     if not secret:
-        return  # no secret configured — open access
-    if x_gwless_secret != secret:
+        return  # no secret configured — the login alone protects the API
+    if not hmac.compare_digest((x_gwless_secret or "").encode(), secret.encode()):
         raise HTTPException(status_code=403, detail="Invalid or missing X-Gwless-Secret header")
 
 
 @app.get("/api/auth/status")
 async def auth_status(request: Request):
-    enabled = _auth_enabled()
-    token = request.cookies.get(_SESSION_COOKIE)
-    return {"auth_enabled": enabled, "authenticated": not enabled or _valid_session(token)}
+    authenticated = auth.check_token(_session_key(), request.cookies.get(auth.SESSION_COOKIE)) is not None
+    return {"auth_enabled": True, "authenticated": authenticated}
 
 
 @app.post("/api/auth/login")
 async def auth_login(request: Request):
-    body = await request.json()
-    username = body.get("username", "")
-    password = body.get("password", "")
+    addr = request.client.host if request.client else "unknown"
+    wait = _login_throttle.retry_after(addr)
+    if wait:
+        return JSONResponse({"detail": f"Too many failed logins — try again in {wait} s"},
+                            status_code=429, headers={"Retry-After": str(wait)})
+    try:
+        body = await request.json()
+    except Exception:
+        body = None
+    if not isinstance(body, dict):
+        body = {}
+    username = str(body.get("username", ""))
+    password = str(body.get("password", ""))
     app_cfg = CONFIG.get("app", {})
-    if (username != app_cfg.get("auth_username", "")
-            or password != app_cfg.get("auth_password", "")):
+    user_ok = hmac.compare_digest(username.encode(), str(app_cfg.get("auth_username", "")).encode())
+    pass_ok = await asyncio.to_thread(auth.verify_password, password, app_cfg.get("auth_password_hash", ""))
+    if not (user_ok and pass_ok):
+        _login_throttle.failed(addr)
         raise HTTPException(status_code=401, detail="Invalid credentials")
-    token = secrets.token_hex(32)
-    _sessions[token] = time.time() + _SESSION_LIFETIME
-    from fastapi.responses import JSONResponse
+    _login_throttle.succeeded(addr)
     resp = JSONResponse({"status": "ok"})
-    resp.set_cookie(_SESSION_COOKIE, token, httponly=True, samesite="strict",
-                    max_age=_SESSION_LIFETIME, path="/")
+    _set_session_cookie(resp)
     return resp
 
 
 @app.post("/api/auth/logout")
 async def auth_logout():
-    from fastapi.responses import JSONResponse
     resp = JSONResponse({"status": "ok"})
-    resp.delete_cookie(_SESSION_COOKIE, path="/")
+    resp.delete_cookie(auth.SESSION_COOKIE, path="/")
     return resp
 
 
@@ -617,8 +648,10 @@ def _masked_config() -> dict:
         cfg["unifi"]["password"] = MASKED
     if cfg.get("app", {}).get("secret"):
         cfg["app"]["secret"] = MASKED
-    if cfg.get("app", {}).get("auth_password"):
-        cfg["app"]["auth_password"] = MASKED
+    # The login is never sent out: the UI only offers to set a new password.
+    cfg.setdefault("app", {}).pop("auth_password_hash", None)
+    cfg["app"].pop("session_key", None)
+    cfg["app"]["auth_password"] = ""
     # Never expose internal callback
     cfg.get("sophos", {}).pop("_save_host_key_cb", None)
     return cfg
@@ -659,9 +692,8 @@ class AppConfig(BaseModel):
     log_level:          str  = "info"
     oui_update_on_start: bool = True
     secret:             str  = ""
-    auth_enabled:       bool = False
     auth_username:      str  = ""
-    auth_password:      str  = ""
+    auth_password:      str  = ""   # a new login password; blank keeps the current one
 
 
 class SyslogConfig(BaseModel):
@@ -720,7 +752,7 @@ MASKED_SENTINEL = "••••••••"
 
 
 @app.post("/api/config", dependencies=[Depends(_require_secret)])
-async def save_config(payload: ConfigPayload):
+async def save_config(payload: ConfigPayload, response: Response):
     """
     Save configuration. Password fields containing the masked sentinel are
     kept from the existing config (not overwritten).
@@ -739,7 +771,22 @@ async def save_config(payload: ConfigPayload):
     new_cfg["sophos"]["api_password"] = _keep_if_masked(new_cfg["sophos"]["api_password"], "sophos", "api_password")
     new_cfg["unifi"]["password"]      = _keep_if_masked(new_cfg["unifi"]["password"],      "unifi",  "password")
     new_cfg["app"]["secret"]          = _keep_if_masked(new_cfg["app"]["secret"],          "app",    "secret")
-    new_cfg["app"]["auth_password"]   = _keep_if_masked(new_cfg["app"]["auth_password"],   "app",    "auth_password")
+
+    # Login: the hash and session key never travel to the UI, so carry them
+    # over; a non-blank password field sets a new password.
+    cur_app = CONFIG.get("app", {})
+    new_password = new_cfg["app"].pop("auth_password", "")
+    if new_password == MASKED_SENTINEL:
+        new_password = ""
+    if new_password and len(new_password) < auth.MIN_PASSWORD_LENGTH:
+        raise HTTPException(400, f"The login password must be at least {auth.MIN_PASSWORD_LENGTH} characters")
+    new_cfg["app"]["auth_username"] = (new_cfg["app"]["auth_username"].strip()
+                                       or cur_app.get("auth_username") or auth.DEFAULT_USERNAME)
+    new_cfg["app"]["auth_password_hash"] = cur_app.get("auth_password_hash", "")
+    new_cfg["app"]["session_key"]        = cur_app.get("session_key", "")
+    if new_password:
+        auth.set_password(new_cfg, new_password)
+    auth.ensure_credentials(new_cfg)
     # Preserve TOFU key — UI sends it back as-is (read-only field)
     new_cfg["sophos"]["ssh_host_key"] = new_cfg["sophos"].get("ssh_host_key") or CONFIG.get("sophos", {}).get("ssh_host_key", "")
 
@@ -749,6 +796,10 @@ async def save_config(payload: ConfigPayload):
     _unifi_error  = None
     _rebuild_caches()
     _start_syslog_if_enabled()
+    if new_password:
+        # The new password signed every session out; keep this one signed in.
+        _set_session_cookie(response)
+        auth.remove_initial_password(_config_path().parent)
 
     return {"status": "saved"}
 
@@ -759,29 +810,38 @@ async def save_config(payload: ConfigPayload):
 # Password fields containing the masked sentinel fall back to the saved config.
 # ---------------------------------------------------------------------------
 
+def _fill_saved_secrets(d: dict, section: str, keys: tuple[str, ...]) -> dict:
+    """Replace masked password fields with the saved ones — but only for the
+    saved host, so a test can never send a saved password somewhere else."""
+    saved = CONFIG.get(section, {})
+    for key in keys:
+        if d.get(key) != MASKED_SENTINEL:
+            continue
+        if (d.get("host") or "").strip().lower() != (saved.get("host") or "").strip().lower():
+            raise HTTPException(400, "Enter the password again to test a host other than the saved one")
+        d[key] = saved.get(key, "")
+    return d
+
+
 def _resolve_sophos_cfg(body: Optional[SophosConfig]) -> dict:
     if body is None:
         return CONFIG["sophos"]
-    d = body.dict()
-    d["password"]     = d["password"]     if d["password"]     != MASKED_SENTINEL else CONFIG.get("sophos", {}).get("password", "")
-    d["api_password"] = d["api_password"] if d["api_password"] != MASKED_SENTINEL else CONFIG.get("sophos", {}).get("api_password", "")
-    return d
+    return _fill_saved_secrets(body.dict(), "sophos", ("password", "api_password"))
 
 
 def _resolve_unifi_cfg(body: Optional[UniFiConfig]) -> dict:
     if body is None:
         return CONFIG["unifi"]
-    d = body.dict()
-    d["password"] = d["password"] if d["password"] != MASKED_SENTINEL else CONFIG.get("unifi", {}).get("password", "")
-    return d
+    return _fill_saved_secrets(body.dict(), "unifi", ("password",))
 
 
 @app.post("/api/test/sophos-ssh", dependencies=[Depends(_require_secret)])
 async def test_sophos_ssh(body: Optional[SophosConfig] = None):
     """Test Sophos SSH connectivity. Accepts inline config or uses saved config."""
+    cfg = _resolve_sophos_cfg(body)
     try:
         from .sophos import fetch_dhcp_leases_ssh
-        leases = fetch_dhcp_leases_ssh(_resolve_sophos_cfg(body))
+        leases = fetch_dhcp_leases_ssh(cfg)
         return {"ok": True, "message": f"Connected — {len(leases)} active lease(s) found"}
     except Exception as e:
         return {"ok": False, "message": str(e)}
@@ -790,9 +850,10 @@ async def test_sophos_ssh(body: Optional[SophosConfig] = None):
 @app.post("/api/test/sophos-api", dependencies=[Depends(_require_secret)])
 async def test_sophos_api(body: Optional[SophosConfig] = None):
     """Test Sophos XML API connectivity. Accepts inline config or uses saved config."""
+    cfg = _resolve_sophos_cfg(body)
     try:
         from .sophos import fetch_dhcp_server_config
-        result = fetch_dhcp_server_config(_resolve_sophos_cfg(body))
+        result = fetch_dhcp_server_config(cfg)
         server_count = len(result.get("servers", []))
         static_count = len(result.get("static_entries", []))
         return {"ok": True, "message": f"Connected — {server_count} DHCP server(s), {static_count} static reservation(s)"}
@@ -803,9 +864,9 @@ async def test_sophos_api(body: Optional[SophosConfig] = None):
 @app.post("/api/test/unifi", dependencies=[Depends(_require_secret)])
 async def test_unifi(body: Optional[UniFiConfig] = None):
     """Test UniFi API connectivity. Accepts inline config or uses saved config."""
+    cfg = _resolve_unifi_cfg(body)
     try:
         from .unifi import UniFiClient
-        cfg = _resolve_unifi_cfg(body)
         host = cfg.get("host", "")
         if host and not host.startswith("http"):
             host = f"https://{host}:{cfg.get('port', 443)}"
@@ -994,6 +1055,17 @@ async def test_unifi_stream(body: Optional[UniFiConfig] = None):
 # Backup / restore
 # ---------------------------------------------------------------------------
 
+# Every secret in config.yaml: left out of a "no passwords" backup, and kept
+# from the running config by a "keep passwords" restore.
+_SECRET_KEYS = [
+    ("sophos", "password"), ("sophos", "api_password"), ("unifi", "password"),
+    ("app", "secret"), ("app", "auth_password_hash"), ("app", "session_key"),
+]
+# The dashboard login: a restore never changes it, so restoring an old or
+# foreign backup can never lock you out.
+_LOGIN_KEYS = [("app", "auth_username"), ("app", "auth_password_hash"), ("app", "session_key")]
+
+
 @app.get("/api/backup", dependencies=[Depends(_require_secret)])
 async def backup_download(skip_passwords: bool = False):
     """Create a ZIP of config.yaml + history.db and return as file download.
@@ -1002,16 +1074,13 @@ async def backup_download(skip_passwords: bool = False):
     """
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        cfg_path = _config_path()
-        if cfg_path.exists():
-            if skip_passwords:
-                with open(cfg_path) as f:
-                    cfg_data = yaml.safe_load(f) or {}
-                for section, key in [("sophos", "password"), ("unifi", "password"), ("app", "secret")]:
-                    cfg_data.get(section, {}).pop(key, None)
-                zf.writestr("config.yaml", yaml.dump(cfg_data, default_flow_style=False, allow_unicode=True))
-            else:
-                zf.write(cfg_path, "config.yaml")
+        # The running config is what config.yaml holds (every change is saved).
+        cfg_data = copy.deepcopy(CONFIG)
+        if skip_passwords:
+            for section, key in _SECRET_KEYS + [("app", "auth_password")]:
+                if isinstance(cfg_data.get(section), dict):
+                    cfg_data[section].pop(key, None)
+        zf.writestr("config.yaml", yaml.dump(cfg_data, default_flow_style=False, allow_unicode=True))
         # Snapshot through SQLite: a plain file copy misses writes still in the WAL.
         zf.writestr("history.db", history.backup_bytes())
     buf.seek(0)
@@ -1059,31 +1128,26 @@ async def backup_restore(file: UploadFile = File(...), skip_passwords: bool = Fa
         except ValueError as e:
             raise HTTPException(400, str(e))
 
-    global CONFIG
     if cfg_bytes is not None:
-        # Snapshot current passwords before overwriting
-        saved_passwords: dict = {}
-        if skip_passwords:
-            saved_passwords = {
-                ("sophos", "password"):  CONFIG.get("sophos", {}).get("password"),
-                ("unifi",  "password"):  CONFIG.get("unifi",  {}).get("password"),
-                ("app",    "secret"):    CONFIG.get("app",    {}).get("secret"),
-            }
-        cfg_path = _config_path()
-        cfg_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cfg_path.with_suffix(".yaml.tmp")
-        tmp.write_bytes(cfg_bytes)
-        tmp.chmod(0o600)
-        tmp.replace(cfg_path)  # atomic on Linux
+        # A partial or hand-edited backup still gets every section.
+        for section in ("sophos", "unifi", "app", "syslog"):
+            if not isinstance(new_cfg.get(section), dict):
+                new_cfg[section] = {}
+        keep = _LOGIN_KEYS + (_SECRET_KEYS if skip_passwords else [])
+        for section, key in keep:
+            if not isinstance(new_cfg.get(section), dict):
+                new_cfg[section] = {}
+            value = CONFIG.get(section, {}).get(key)
+            if value:
+                new_cfg[section][key] = value
+        if not isinstance(new_cfg.get("app"), dict):
+            new_cfg["app"] = {}
+        for legacy in ("auth_enabled", "auth_password"):
+            new_cfg["app"].pop(legacy, None)
+        auth.ensure_credentials(new_cfg)
+        _save_config(new_cfg)
         CONFIG.clear()
         CONFIG.update(new_cfg)
-        # Re-apply saved passwords if requested
-        if skip_passwords:
-            for (section, key), value in saved_passwords.items():
-                if value is not None:
-                    CONFIG.setdefault(section, {})[key] = value
-            # Persist back to disk (atomic write)
-            _save_config(CONFIG)
         _rebuild_caches()
         logger.info("Config restored from backup (skip_passwords=%s)", skip_passwords)
 
