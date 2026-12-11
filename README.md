@@ -65,7 +65,7 @@ The installer prompts for optional customisation (CT ID, RAM, disk, bridge), the
 
 1. Downloads the Debian 13 template if needed
 2. Creates an unprivileged LXC and configures it
-3. Installs Python dependencies and the `gwless` systemd service
+3. Installs the latest release (checked against its SHA-256 checksum), Python dependencies and the `gwless` systemd service
 4. Sets a random root password and enables SSH
 5. Prints the dashboard URL, SSH address, and root password
 
@@ -77,13 +77,20 @@ Open the dashboard URL, click **⚙ Settings**, enter your UniFi and Sophos cred
 
 ### In-app (recommended)
 
-**⚙ Settings → Update → Check for update** — fetches the latest version and changelog, then lets you apply with one click. `config.yaml`, `oui.json`, and `history.db` are preserved.
+**⚙ Settings → Update → Check for update** — looks up the latest [release](https://github.com/jonaskul/gwless/releases) and its changelog, then lets you apply with one click. `config.yaml`, `oui.json`, and `history.db` are preserved.
+
+Updates install GitHub releases, never the main branch. The release's tarball is checked against the SHA-256 checksum published with it before anything is unpacked.
 
 ### Manual
 
 ```bash
-bash /opt/gwless/update.sh
+bash /opt/gwless/update.sh            # the latest release
+bash /opt/gwless/update.sh v0.3.20    # a given release, e.g. to go back one
 ```
+
+### Making a release
+
+Make a release on GitHub's Releases page with a new tag `v<VERSION>` (e.g. `v0.3.20` when `VERSION` says `0.3.20`). The Release workflow runs the tests and attaches `gwless-<version>.tar.gz` and its `.sha256` to the release.
 
 ---
 

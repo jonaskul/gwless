@@ -7,7 +7,8 @@ set -euo pipefail
 RED='\033[0;31m'; GREEN='\033[0;32m'; AMBER='\033[0;33m'; CYAN='\033[0;36m'; BOLD='\033[1m'; NC='\033[0m'
 
 GWLESS_REPO="https://github.com/jonaskul/gwless"
-GWLESS_BRANCH="main"
+# Installs the latest release; GWLESS_VERSION=v0.3.20 picks another one.
+GWLESS_VERSION="${GWLESS_VERSION:-}"
 
 info()  { echo -e "${CYAN}  ·${NC} $*"; }
 ok()    { echo -e "${GREEN}  ✓${NC} $*"; }
@@ -149,14 +150,29 @@ if [[ -f "${SCRIPT_DIR}/backend/main.py" ]]; then
     || die "Failed to extract application code inside container."
   rm -f "${TMPTAR}"
 else
-  info "Downloading Gwless from GitHub (branch: ${GWLESS_BRANCH})..."
-  pct exec "${CT_ID}" -- bash -c "
-    export DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 LC_ALL=C.UTF-8 &&
-    apt-get update -qq &&
-    apt-get install -y curl --no-install-recommends -qq &&
-    curl -fsSL '${GWLESS_REPO}/archive/refs/heads/${GWLESS_BRANCH}.tar.gz' \
-      | tar -xz --strip-components=1 -C /opt/gwless
-  " || die "Failed to download Gwless from GitHub."
+  # The latest GitHub release, never main: its tarball is checked against the
+  # .sha256 published with it before it goes into the container.
+  if [[ -z "${GWLESS_VERSION}" ]]; then
+    GWLESS_VERSION="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "${GWLESS_REPO}/releases/latest" \
+                      | sed -n 's|.*/releases/tag/||p')" || GWLESS_VERSION=""
+    [[ -n "${GWLESS_VERSION}" ]] || die "Could not find the latest release of ${GWLESS_REPO}."
+  fi
+  GWLESS_VERSION="v${GWLESS_VERSION#v}"
+  NAME="gwless-${GWLESS_VERSION#v}"
+  info "Downloading Gwless ${GWLESS_VERSION} from GitHub..."
+  DLDIR="$(mktemp -d /tmp/gwless-XXXXXX)"
+  for f in "${NAME}.tar.gz" "${NAME}.tar.gz.sha256"; do
+    curl -fsSL "${GWLESS_REPO}/releases/download/${GWLESS_VERSION}/${f}" -o "${DLDIR}/${f}" \
+      || die "Release ${GWLESS_VERSION} has no ${f}."
+  done
+  (cd "${DLDIR}" && sha256sum -c --status "${NAME}.tar.gz.sha256") \
+    || die "${NAME}.tar.gz does not match its checksum."
+  ok "Checksum verified"
+  pct push "${CT_ID}" "${DLDIR}/${NAME}.tar.gz" /tmp/gwless.tar.gz
+  pct exec "${CT_ID}" -- bash -c \
+    "tar -xzf /tmp/gwless.tar.gz --strip-components=1 --no-same-owner -C /opt/gwless && rm /tmp/gwless.tar.gz" \
+    || die "Failed to extract application code inside container."
+  rm -rf "${DLDIR}"
 fi
 
 # ── Install Python, dependencies & openssh-server ─────────────────────────────
@@ -164,7 +180,7 @@ info "Installing dependencies (this may take a minute)..."
 pct exec "${CT_ID}" -- bash -c "
   export DEBIAN_FRONTEND=noninteractive LANG=C.UTF-8 LC_ALL=C.UTF-8 &&
   apt-get update -qq &&
-  apt-get install -y python3 python3-pip openssh-server --no-install-recommends -qq &&
+  apt-get install -y python3 python3-pip openssh-server curl ca-certificates --no-install-recommends -qq &&
   pip3 install -r /opt/gwless/requirements.txt \
     --break-system-packages --quiet \
     --no-warn-script-location --root-user-action=ignore

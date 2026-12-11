@@ -1,3 +1,9 @@
+## v0.3.20 — 2026-12-12
+
+- feat: updates install the latest GitHub release instead of main, checked against the release's SHA-256 checksum
+- feat: install.sh installs the latest release the same way (GWLESS_VERSION picks another)
+- ci: Release workflow attaches gwless-<version>.tar.gz and its .sha256 to each release
+
 ## v0.3.19 — 2026-10-06
 
 - fix: history backup and restore were broken in both directions
