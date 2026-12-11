@@ -1,3 +1,12 @@
+## v0.4.0 — 2026-12-12
+
+- security: the dashboard always requires a login; the installer creates `admin` with a random password (upgrades: a login that was on keeps working, otherwise a new password is written to `/opt/gwless/initial-admin-password`)
+- security: login password stored as a scrypt hash, constant-time checks, 5 failed logins per address per 5 minutes, sessions survive restarts and end when the password changes
+- security: state-changing API calls need the `X-Gwless-Request` header, so other web pages cannot post to Gwless
+- security: Test buttons use a saved password only against the saved host
+- feat: `reset-password.sh` sets a new login from the Proxmox host (`pct exec <CTID> -- bash /opt/gwless/reset-password.sh`)
+- fix: "no passwords" backups left out only some secrets, and "keep passwords" restores overwrote the Sophos API password; a restore never changes the login
+
 ## v0.3.20 — 2026-12-12
 
 - feat: updates install the latest GitHub release instead of main, checked against the release's SHA-256 checksum

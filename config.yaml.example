@@ -23,7 +23,9 @@ app:
   log_level: info               # debug | info | warning | error
                                 # Note: log level in gwless.service is separate; change ExecStart there too.
   oui_update_on_start: true     # download OUI vendor database if not present
-  # secret: ""                  # Optional: protects Settings/refresh endpoints. Set here, enter in the UI Secret field.
+  # secret: ""                  # Optional extra check on changes, on top of the login. Enter it in the UI Secret field.
+  # The dashboard login (auth_username, auth_password_hash, session_key) is created on
+  # first start; change it in Settings or with: bash /opt/gwless/reset-password.sh
 
 syslog:
   enabled: false                # Enable embedded UDP syslog receiver

@@ -928,11 +928,15 @@ tr.data-row.selected { background: rgba(88,166,255,0.07); }
   font-size: 12px; color: var(--red); margin-top: 10px;
   min-height: 16px; text-align: center;
 }
+#login-help { font-size: 11px; color: var(--text-muted); margin-top: 8px; }
+#login-help summary { cursor: pointer; text-align: center; }
+#login-help p { margin: 8px 0 0; font-size: 11px; }
+#login-help code { font-size: 10.5px; word-break: break-all; }
 </style>
 </head>
 <body>
 
-<!-- Login overlay (shown when auth is enabled and no valid session) -->
+<!-- Login overlay (shown when there is no valid session) -->
 <div id="login-overlay">
   <div id="login-card">
     <h1>⬡ Gwless</h1>
@@ -943,6 +947,13 @@ tr.data-row.selected { background: rgba(88,166,255,0.07); }
     <input type="password" id="login-password" autocomplete="current-password">
     <button id="login-btn" onclick="submitLogin()">Sign in</button>
     <div id="login-error"></div>
+    <details id="login-help">
+      <summary>First login or forgot the password?</summary>
+      <p>After a new install, or the update to v0.4.0, the first password is in
+        <code>/opt/gwless/initial-admin-password</code> (the installer also printed it). To read it, or to set a new one, run on the Proxmox host:</p>
+      <p><code>pct exec &lt;CTID&gt; -- cat /opt/gwless/initial-admin-password</code></p>
+      <p><code>pct exec &lt;CTID&gt; -- bash /opt/gwless/reset-password.sh</code></p>
+    </details>
   </div>
 </div>
 
@@ -1282,15 +1293,10 @@ tr.data-row.selected { background: rgba(88,166,255,0.07); }
 
       <div class="settings-section-title" style="margin-top:16px">Login</div>
       <p style="color:var(--text-muted);font-size:12px;margin:0 0 10px">
-        Require a username and password to access the dashboard.
+        The dashboard always requires this login. Changing the password signs out every other session.
+        Locked out? Run <code style="font-size:11px">pct exec &lt;CTID&gt; -- bash /opt/gwless/reset-password.sh</code> on the Proxmox host.
       </p>
-      <div class="settings-row single">
-        <label style="display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer">
-          <input id="a-auth-enabled" type="checkbox">
-          Enable login page
-        </label>
-      </div>
-      <div id="a-auth-fields" style="display:none;margin-top:10px">
+      <div id="a-auth-fields">
         <div class="settings-row">
           <div class="settings-field">
             <label>Username</label>
@@ -1298,14 +1304,14 @@ tr.data-row.selected { background: rgba(88,166,255,0.07); }
           </div>
           <div class="settings-field">
             <label>Password</label>
-            <input id="a-auth-pass" type="password" autocomplete="new-password" placeholder="leave blank to keep current">
+            <input id="a-auth-pass" type="password" autocomplete="new-password" placeholder="new password — blank keeps the current one">
           </div>
         </div>
       </div>
 
       <div class="settings-section-title" style="margin-top:16px">API Secret</div>
       <p style="color:var(--text-muted);font-size:12px;margin:0 0 10px">
-        Protects Settings from other LAN users. Set <code style="font-size:11px">app.secret</code> in <code style="font-size:11px">config.yaml</code> to enable.
+        Optional extra check on changes, on top of the login (for scripts calling the API). Set <code style="font-size:11px">app.secret</code> in <code style="font-size:11px">config.yaml</code> to enable.
       </p>
       <div class="settings-row single">
         <div class="settings-field">
@@ -1393,6 +1399,31 @@ tr.data-row.selected { background: rgba(88,166,255,0.07); }
 <div id="loading"><div class="spinner"></div> Refreshing…</div>
 
 <script>
+// ─────────────────────────────────────────────────────────────────────────────
+// API calls: every state-changing request carries X-Gwless-Request (the server
+// refuses any without it, which stops other sites from posting here), and a
+// 401 means the session ended, so the login form comes back.
+// ─────────────────────────────────────────────────────────────────────────────
+const _fetch = window.fetch.bind(window);
+window.fetch = async (input, init = {}) => {
+  const url = typeof input === 'string' ? input : input.url;
+  const sameOrigin = new URL(url, location.href).origin === location.origin;
+  if (sameOrigin) {
+    const headers = new Headers(init.headers || {});
+    headers.set('X-Gwless-Request', '1');
+    init = { ...init, headers };
+  }
+  const resp = await _fetch(input, init);
+  if (sameOrigin && resp.status === 401 && !url.startsWith('/api/auth/')) {
+    const overlay = document.getElementById('login-overlay');
+    if (overlay && !overlay.classList.contains('open')) {
+      overlay.classList.add('open');
+      document.getElementById('login-username').focus();
+    }
+  }
+  return resp;
+};
+
 // ─────────────────────────────────────────────────────────────────────────────
 // State
 // ─────────────────────────────────────────────────────────────────────────────
@@ -2578,11 +2609,8 @@ async function openSettings() {
     document.getElementById('a-loglevel').value = a.log_level || 'info';
     document.getElementById('a-oui').checked    = a.oui_update_on_start !== false;
     document.getElementById('a-secret').value   = sessionStorage.getItem('gwlessSecret') || '';
-    const authOn = !!a.auth_enabled;
-    document.getElementById('a-auth-enabled').checked = authOn;
-    document.getElementById('a-auth-fields').style.display = authOn ? '' : 'none';
     document.getElementById('a-auth-user').value = a.auth_username || '';
-    document.getElementById('a-auth-pass').value = a.auth_password ? '••••••••' : '';
+    document.getElementById('a-auth-pass').value = '';
   } catch (e) {
     console.error('Failed to load config:', e);
   }
@@ -2802,9 +2830,8 @@ async function applySettings() {
       port:               8080,
       log_level:          document.getElementById('a-loglevel').value,
       oui_update_on_start: document.getElementById('a-oui').checked,
-      auth_enabled:       document.getElementById('a-auth-enabled').checked,
       auth_username:      document.getElementById('a-auth-user').value.trim(),
-      auth_password:      document.getElementById('a-auth-pass').value || '••••••••',
+      auth_password:      document.getElementById('a-auth-pass').value,
     },
   };
 
@@ -2814,7 +2841,11 @@ async function applySettings() {
       headers: { 'Content-Type': 'application/json', ..._getSecretHeaders() },
       body: JSON.stringify(payload),
     });
-    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    if (!resp.ok) {
+      const detail = await resp.json().then(d => d.detail).catch(() => null);
+      throw new Error(typeof detail === 'string' ? detail : 'HTTP ' + resp.status);
+    }
+    document.getElementById('a-auth-pass').value = '';
     saveResult.className = 'save-result';
     saveResult.textContent = '✓ Saved';
     document.getElementById('settings-btn').classList.remove('needs-setup');
@@ -3088,8 +3119,8 @@ async function checkAuth() {
     const r = await fetch('/api/auth/status');
     const d = await r.json();
     const btn = document.getElementById('signout-btn');
-    if (btn) btn.style.display = d.auth_enabled ? '' : 'none';
-    if (d.auth_enabled && !d.authenticated) {
+    if (btn) btn.style.display = '';
+    if (!d.authenticated) {
       document.getElementById('login-overlay').classList.add('open');
       document.getElementById('login-username').focus();
       return false;
@@ -3111,6 +3142,10 @@ async function submitLogin() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username: user, password: pass }),
     });
+    if (r.status === 429) {
+      errEl.textContent = await r.json().then(d => d.detail).catch(() => 'Too many failed logins — wait a few minutes');
+      return;
+    }
     if (!r.ok) { errEl.textContent = 'Invalid username or password'; return; }
     document.getElementById('login-overlay').classList.remove('open');
     fetch('/api/update/info').then(r => r.json()).then(d => {
@@ -3180,10 +3215,6 @@ document.addEventListener('DOMContentLoaded', () => {
     })
   );
 
-  // Auth-enabled toggle shows/hides credential fields
-  document.getElementById('a-auth-enabled').addEventListener('change', function () {
-    document.getElementById('a-auth-fields').style.display = this.checked ? '' : 'none';
-  });
 
   // Settings button
   document.getElementById('settings-btn').addEventListener('click', openSettings);

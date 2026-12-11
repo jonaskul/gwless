@@ -50,7 +50,7 @@ The LXC container needs outbound internet access on first start to download Pyth
 - In-app OS update (`apt upgrade`) streamed live
 - Backup & Restore — download/upload a ZIP of `config.yaml` + `history.db`
 - OUI vendor lookup — local database, auto-downloaded on first start, manual update in Settings
-- Optional login page — username/password auth with 24 h sessions, enabled from Settings
+- Login required — random first password from the installer, reset from the Proxmox host if you are locked out
 - Version number displayed in the header
 
 ---
@@ -67,7 +67,8 @@ The installer prompts for optional customisation (CT ID, RAM, disk, bridge), the
 2. Creates an unprivileged LXC and configures it
 3. Installs the latest release (checked against its SHA-256 checksum), Python dependencies and the `gwless` systemd service
 4. Sets a random root password and enables SSH
-5. Prints the dashboard URL, SSH address, and root password
+5. Creates the dashboard login (`admin` with a random password)
+6. Prints the dashboard URL, SSH address, root password and dashboard login
 
 Open the dashboard URL, click **⚙ Settings**, enter your UniFi and Sophos credentials, and use the **Test** buttons before saving.
 
@@ -132,24 +133,41 @@ After saving the server, go to **Log Settings** and ensure **DHCP** events are e
 
 ## Security
 
-### Login Page
+### Login
 
-1. Open **⚙ Settings → App → Login**
-2. Tick **Enable login page**, set a username and password, click **Save**
-3. All `/api/*` endpoints are immediately protected
+The dashboard always requires a login (since v0.4.0). Every `/api/*` endpoint except login, logout, auth status and the version needs a session.
 
-Sessions expire after 24 hours of inactivity. The session cookie is `HttpOnly` and `SameSite=Strict`.
+- **First password**: the installer creates the user `admin` with a random password, prints it, and also leaves it in `/opt/gwless/initial-admin-password` until you change it.
+- **Upgrading from v0.3.x**: if the login page was on, the same username and password keep working. If it was off, the first start of v0.4.0 creates `admin` with a random password in `/opt/gwless/initial-admin-password` (also logged to the journal). From the Proxmox host: `pct exec <CTID> -- cat /opt/gwless/initial-admin-password`.
+- **Change it** in **⚙ Settings → App → Login** (at least 8 characters). That signs out every other session.
+- The password is stored only as a scrypt hash. Sessions last 24 hours from the last activity and survive restarts; the cookie is `HttpOnly` and `SameSite=Strict`.
+- After 5 failed logins in 5 minutes, that address has to wait up to 5 minutes. Other addresses, and the reset below, are unaffected.
+
+#### Locked out?
+
+The Proxmox host always has root in the container, so you can set a new password from there:
+
+```bash
+pct exec <CTID> -- bash /opt/gwless/reset-password.sh                  # prints a new random password
+pct exec <CTID> -- bash /opt/gwless/reset-password.sh --password '...'  # or choose one
+```
+
+It signs out every session and restarts the service. A backup restore never changes the login, so restoring an old backup cannot lock you out either.
+
+### Cross-site requests
+
+Every state-changing API request (POST, PATCH, DELETE) must carry the header `X-Gwless-Request: 1`; the dashboard adds it. Another web page can make your browser send a plain form post to Gwless, but not with a custom header, so such requests are refused (403). Scripts calling the API must add the header themselves.
 
 ### API Secret
 
-Mutating endpoints can be protected with a shared secret.
+An optional extra check on top of the login, for mutating endpoints.
 
 1. Set `app.secret: your-secret` in `config.yaml` and restart
 2. Enter the same value in **⚙ Settings → App → API Secret** — sent as `X-Gwless-Secret`
 
-Read-only endpoints (`GET /api/clients`, masked `GET /api/config`) remain open.
+### Saved passwords
 
-> The API Secret and the login page are independent. Login controls who can view the dashboard; the Secret controls who can change settings.
+Settings never sends saved passwords back to the browser. The **Test** buttons use the saved Sophos/UniFi password only against the saved host: to test another host, type the password again.
 
 ### SSH Host Key Pinning
 
@@ -205,9 +223,9 @@ All settings can be managed from the **⚙ Settings** panel. Direct file referen
 | `log_level` | `info` | `debug` / `info` / `warning` / `error` |
 | `oui_update_on_start` | `true` | Download OUI database if missing |
 | `secret` | — | Optional API secret (protects mutating endpoints) |
-| `auth_enabled` | `false` | Enable login page |
-| `auth_username` | — | Login username |
-| `auth_password` | — | Login password |
+| `auth_username` | `admin` | Dashboard login username |
+| `auth_password_hash` | *(generated)* | scrypt hash of the login password — set it with Settings or `reset-password.sh` |
+| `session_key` | *(generated)* | Signs session cookies; changes with the password |
 
 ---
 
@@ -248,15 +266,15 @@ All settings can be managed from the **⚙ Settings** panel. Direct file referen
 | `POST /api/update/apply` | Run `update.sh`, stream output (SSE) |
 | `POST /api/update/os` | Run `apt upgrade`, stream output (SSE) |
 
-### Auth *(only present when `app.auth_enabled` is true)*
+### Auth
 
 | Endpoint | Description |
 |----------|-------------|
-| `GET /api/auth/status` | Returns `{auth_enabled, authenticated}` |
+| `GET /api/auth/status` | Returns `{auth_enabled: true, authenticated}` |
 | `POST /api/auth/login` | Login with `{username, password}` — sets session cookie |
 | `POST /api/auth/logout` | Clears session |
 
-### Configuration *(protected if `app.secret` is set)*
+### Configuration *(also checks `X-Gwless-Secret` if `app.secret` is set)*
 
 | Endpoint | Description |
 |----------|-------------|
