@@ -1,0 +1,56 @@
+name: Release
+# Make a release on GitHub's Releases page with a new tag v<VERSION> (for
+# example v0.3.20 when VERSION says 0.3.20): the tests run, and
+# gwless-<version>.tar.gz with its .sha256 is attached to the release.
+# The in-app update, update.sh and install.sh install from that tarball.
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: The tag names VERSION
+        run: |
+          version="$(tr -d '[:space:]' < VERSION)"
+          if [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match VERSION (${version}). Tag the commit whose VERSION it names."
+            exit 1
+          fi
+
+      - name: Test
+        run: |
+          pip install -q -r requirements-dev.txt
+          python -m pytest -q
+          bash -n install.sh update.sh scripts/package.sh
+
+      - name: Pack
+        run: scripts/package.sh "$GITHUB_REF_NAME"
+
+      - name: Check the tarball
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          (cd dist && sha256sum -c "gwless-$v.tar.gz.sha256")
+          tar -tzf "dist/gwless-$v.tar.gz" | grep -qx "gwless-$v/backend/main.py"
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v="${GITHUB_REF_NAME#v}"
+          files=("dist/gwless-$v.tar.gz" "dist/gwless-$v.tar.gz.sha256")
+          # The release may have been made on GitHub's page with a new tag: then add to it.
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" "${files[@]}" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" "${files[@]}" --title "gwless $v" --generate-notes
+          fi

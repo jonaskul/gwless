@@ -6,3 +6,6 @@ history.db
 
 # Test artefacts
 .pytest_cache/
+
+# Release tarballs (scripts/package.sh)
+dist/

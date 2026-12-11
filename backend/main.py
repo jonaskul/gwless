@@ -851,14 +851,26 @@ async def update_info():
 
 @app.get("/api/update/check")
 async def update_check():
-    """Compare installed version with latest on GitHub; fetch remote changelog."""
+    """Compare installed version with the latest GitHub release; fetch its changelog.
+
+    Updates come from releases, never from main: update.sh installs the latest
+    release's tarball after checking it against the release's .sha256.
+    """
     import urllib.request
     import re as _re
     current = _read_version()
     try:
-        base = "https://raw.githubusercontent.com/jonaskul/gwless/main"
-        with urllib.request.urlopen(f"{base}/VERSION", timeout=5) as resp:
-            latest = resp.read().decode().strip()
+        # GitHub answers /releases/latest with a redirect to the latest release's
+        # tag, which needs no API call (and so meets no API rate limit).
+        req = urllib.request.Request(
+            "https://github.com/jonaskul/gwless/releases/latest", method="HEAD")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            final = resp.geturl()
+        if "/releases/tag/" not in final:
+            raise RuntimeError("no release published yet")
+        tag = final.rsplit("/releases/tag/", 1)[1].strip("/")
+        latest = tag.removeprefix("v")
+        base = f"https://raw.githubusercontent.com/jonaskul/gwless/{tag}"
         try:
             with urllib.request.urlopen(f"{base}/CHANGELOG.md", timeout=5) as resp:
                 cl_text = resp.read().decode()
