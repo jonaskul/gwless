@@ -1,0 +1,12 @@
+---
+galaxy_info:
+  role_name: gwless
+  namespace: jonaskul
+  author: jonaskul
+  description: Installs gwless, a DHCP and network client dashboard, from a release tarball
+  license: MIT
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Debian
+      versions: [trixie]
+dependencies: []

@@ -3,9 +3,20 @@
 # Run inside the container, or from the Proxmox host:
 #   pct exec <CTID> -- bash /opt/gwless/reset-password.sh
 #   pct exec <CTID> -- bash /opt/gwless/reset-password.sh --password 'new-password'
+# Installed by Ansible, the same script is /opt/gwless/current/reset-password.sh.
 set -euo pipefail
-cd /opt/gwless
-python3 -m backend.reset_password "$@"
+cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")"
+
+python=python3
+run=()
+# Installed by Ansible: its own Python, the data folder from the service's
+# environment, and run as the service's user so the files stay its own.
+if [[ -f /etc/gwless/env ]]; then
+    set -a; . /etc/gwless/env; set +a
+    [[ -x .venv/bin/python ]] && python=.venv/bin/python
+    id gwless &>/dev/null && run=(runuser -u gwless --preserve-environment --)
+fi
+"${run[@]}" "$python" -m backend.reset_password "$@"
 case "${1:-}" in --if-unset|-h|--help) ;; *)
     systemctl restart gwless
     echo "Service restarted." ;;

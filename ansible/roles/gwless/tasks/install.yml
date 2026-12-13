@@ -1,0 +1,142 @@
+---
+# python3-packaging: Ansible's pip module needs it on the server (a minimal
+# Debian has not got it).
+- name: Install Python
+  ansible.builtin.apt:
+    name: [python3, python3-venv, python3-packaging, ca-certificates]
+    update_cache: true
+    cache_valid_time: 86400
+
+- name: Install Debian's security updates by themselves
+  ansible.builtin.apt:
+    name: unattended-upgrades
+  when: gwless_unattended_upgrades | bool
+
+- name: Make the service user
+  ansible.builtin.user:
+    name: "{{ gwless_user }}"
+    system: true
+    home: "{{ gwless_data_dir }}"
+    create_home: false
+    shell: /usr/sbin/nologin
+
+- name: Make the folders
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.owner }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - {path: "{{ gwless_root }}", owner: root, mode: "0755"}
+    - {path: "{{ gwless_root }}/releases", owner: root, mode: "0755"}
+    - {path: "{{ gwless_config_dir }}", owner: root, mode: "0755"}
+    - {path: "{{ gwless_data_dir }}", owner: "{{ gwless_user }}", mode: "0700"}
+  loop_control:
+    label: "{{ item.path }}"
+
+# A check run on a new server makes no folders, so there is nothing to
+# unpack into yet.
+- name: See whether the releases folder exists
+  ansible.builtin.stat:
+    path: "{{ gwless_root }}/releases"
+  register: gwless__releases
+
+- name: Unpack release {{ gwless_version }}
+  ansible.builtin.unarchive:
+    src: "{{ gwless__tarball }}"
+    dest: "{{ gwless_root }}/releases"
+    creates: "{{ gwless__release_dir }}/VERSION"
+    owner: root
+    group: root
+  when: gwless__releases.stat.exists or not ansible_check_mode
+
+- name: See whether the release is unpacked
+  ansible.builtin.stat:
+    path: "{{ gwless__release_dir }}/VERSION"
+  register: gwless__unpacked
+
+# Each release has its own Python environment, so switching is one link.
+- name: Install its Python packages
+  ansible.builtin.pip:
+    requirements: "{{ gwless__release_dir }}/requirements.txt"
+    virtualenv: "{{ gwless__release_dir }}/.venv"
+    virtualenv_command: python3 -m venv
+  when: gwless__unpacked.stat.exists  # not yet, in a check run
+
+- name: Write the environment
+  ansible.builtin.template:
+    src: env.j2
+    dest: "{{ gwless_config_dir }}/env"
+    owner: root
+    group: "{{ gwless_user }}"
+    mode: "0640"
+  notify: Restart gwless
+
+# The settings are made on the page and kept in config.yaml on the data
+# volume: Ansible only writes the first one, and never changes it after.
+- name: Write the first config.yaml
+  ansible.builtin.copy:
+    src: "{{ gwless__release_dir }}/config.yaml.example"
+    dest: "{{ gwless_data_dir }}/config.yaml"
+    remote_src: true
+    force: false
+    owner: "{{ gwless_user }}"
+    group: "{{ gwless_user }}"
+    mode: "0600"
+  when: gwless__unpacked.stat.exists
+  notify: Restart gwless
+
+# Login is always on: a new install gets a random password, in
+# initial-admin-password on the data volume until it is changed on the page.
+- name: Make the dashboard login, if there is none
+  ansible.builtin.command:
+    # As the service's user, so config.yaml and the password file stay its own.
+    argv:
+      - runuser
+      - -u
+      - "{{ gwless_user }}"
+      - --
+      - "{{ gwless__release_dir }}/.venv/bin/python"
+      - -m
+      - backend.reset_password
+      - --if-unset
+    chdir: "{{ gwless__release_dir }}"
+  environment:
+    GWLESS_DATA_DIR: "{{ gwless_data_dir }}"
+  register: gwless__login
+  changed_when: "'password:' in gwless__login.stdout"
+  no_log: true  # prints the new password
+  when: gwless__unpacked.stat.exists and not ansible_check_mode
+
+- name: Say where the first password is
+  ansible.builtin.debug:
+    msg: >-
+      A new dashboard login was made. Read it in the container:
+      cat {{ gwless_data_dir }}/initial-admin-password
+      (pct exec <CTID> -- cat {{ gwless_data_dir }}/initial-admin-password)
+  when: "'password:' in (gwless__login.stdout | default(''))"
+
+# A check run on a new server writes no unit, so systemd would not know the
+# service: the service tasks and the restart are skipped then.
+- name: See whether the service is installed yet
+  ansible.builtin.stat:
+    path: /etc/systemd/system/gwless.service
+  register: gwless__unit_before
+
+- name: Write the service unit
+  ansible.builtin.template:
+    src: gwless.service.j2
+    dest: /etc/systemd/system/gwless.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart gwless
+
+- name: Switch to release {{ gwless_version }}
+  ansible.builtin.file:
+    src: "{{ gwless__release_dir }}"
+    dest: "{{ gwless_root }}/current"
+    state: link
+    force: true  # in a check run the release is not unpacked yet
+  notify: Restart gwless

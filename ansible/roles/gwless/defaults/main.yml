@@ -1,0 +1,35 @@
+---
+# The release to run: a tag of jonaskul/gwless without the "v".
+gwless_version: "0.4.0"
+
+# Where the release tarball comes from. By default it is downloaded from the
+# GitHub release on the machine running Ansible and copied over; the server
+# needs no access to GitHub.
+gwless_repo: jonaskul/gwless
+# A token that can read the repo's releases; empty works (the repo is public).
+gwless_github_token: ""
+# Or a tarball already on the machine running Ansible (made by
+# scripts/package.sh); then nothing is downloaded.
+gwless_tarball: ""
+# Where downloads are kept on the machine running Ansible.
+gwless_download_dir: "{{ lookup('env', 'HOME') }}/.cache/gwless"
+
+gwless_user: gwless
+gwless_root: /opt/gwless
+# config.yaml (the settings made on the page), history.db, oui.json and the
+# first password. Give it its own volume, so the code can be replaced.
+gwless_data_dir: /var/lib/gwless
+gwless_config_dir: /etc/gwless
+gwless_port: 8080
+# Releases kept on the server besides the one running (to go back to).
+gwless_keep_releases: 2
+
+# More environment for the service.
+gwless_env: {}
+
+# Debian security updates by themselves (unattended-upgrades): the page's
+# "Update OS packages" is off when Ansible manages gwless.
+gwless_unattended_upgrades: true
+
+# Set false to install without starting (an image, a test without systemd).
+gwless_manage_service: true

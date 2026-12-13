@@ -1,0 +1,23 @@
+---
+- name: Check the version asked for
+  ansible.builtin.assert:
+    that: gwless_version is match('^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$')
+    fail_msg: "gwless_version should look like 0.4.0, not {{ gwless_version }}"
+    quiet: true
+
+- name: Get the release tarball
+  ansible.builtin.import_tasks: fetch.yml
+  tags: [gwless, fetch]
+
+- name: Install the release
+  ansible.builtin.import_tasks: install.yml
+  tags: [gwless]
+
+- name: Run the service
+  ansible.builtin.import_tasks: service.yml
+  when: gwless_manage_service | bool
+  tags: [gwless, service]
+
+- name: Remove old releases
+  ansible.builtin.import_tasks: cleanup.yml
+  tags: [gwless]

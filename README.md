@@ -72,9 +72,26 @@ The installer prompts for optional customisation (CT ID, RAM, disk, bridge), the
 
 Open the dashboard URL, click **⚙ Settings**, enter your UniFi and Sophos credentials, and use the **Test** buttons before saving.
 
+### With Ansible (no installer)
+
+`ansible/roles/gwless` installs a release into an existing Debian 13 machine or container, the same way as [dynet-watch](https://github.com/jonaskul/dynet-watch): the tarball is downloaded on the machine running Ansible, checked against its `.sha256` and copied over. Each release gets its own folder and Python environment under `/opt/gwless/releases/`, and `/opt/gwless/current` points at the one that runs. The service runs as its own user `gwless`, not root. It may bind UDP 514 for syslog and write nothing but `/var/lib/gwless`.
+
+```bash
+cd ansible
+cp inventory.example.yml inventory.yml         # fill in the host and gwless_version
+ansible-playbook playbook.yml --check --diff   # what would change
+ansible-playbook playbook.yml
+```
+
+Installed this way (`GWLESS_MANAGED=ansible` in `/etc/gwless/env`), the in-app update and **Update OS packages** are off: a new version is a new `gwless_version`, and Debian's security updates install by themselves (unattended-upgrades). The data is in `/var/lib/gwless` (`GWLESS_DATA_DIR`). The first password is in `/var/lib/gwless/initial-admin-password`. To reset the login, run `pct exec <CTID> -- bash /opt/gwless/current/reset-password.sh`.
+
+In the lab, tryggvang-azure's `proxmox` workflow runs this role, from the tag of the release it installs.
+
 ---
 
 ## Updating
+
+Installed with Ansible? Then change `gwless_version` instead: the steps below are for the installer's container.
 
 ### In-app (recommended)
 
@@ -298,7 +315,7 @@ All settings can be managed from the **⚙ Settings** panel. Direct file referen
 
 ## Persistent Data
 
-Stored in `/opt/gwless/` — never overwritten by updates:
+Stored in `/opt/gwless/` (installer) or `/var/lib/gwless/` (Ansible, `GWLESS_DATA_DIR`), never overwritten by updates:
 
 | File | Purpose |
 |------|---------|

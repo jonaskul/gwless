@@ -47,3 +47,43 @@ jobs:
             grep -E '^(FAILED|ERROR) ' pytest.out | head -20 | sed 's/^/::error title=Test failed::/'
             exit 1
           }
+
+  ansible:
+    name: Ansible role
+    # Lints the role, previews it with --check on the clean runner, then
+    # installs a freshly packed release on it (it has systemd) twice: the
+    # second run must change nothing.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - run: pipx install ansible-core && pipx inject ansible-core ansible-lint --include-apps
+      - name: Lint
+        run: cd ansible && ansible-lint && ansible-playbook playbook.yml -i inventory.example.yml --syntax-check
+      - name: Pack
+        run: |
+          v="$(tr -d '[:space:]' < VERSION)"
+          scripts/package.sh "$v"
+          echo "V=$v" >> "$GITHUB_ENV"
+      - name: Check mode on the clean machine (a PR's preview of a new server)
+        run: cd ansible && ansible-playbook tests/localhost.yml --check --diff -e version=$V -e tarball=$PWD/../dist/gwless-$V.tar.gz
+      - name: Install
+        run: cd ansible && ansible-playbook tests/localhost.yml -e version=$V -e tarball=$PWD/../dist/gwless-$V.tar.gz
+      - name: Run again, nothing should change
+        run: |
+          cd ansible
+          ansible-playbook tests/localhost.yml -e version=$V -e tarball=$PWD/../dist/gwless-$V.tar.gz | tee run2.log
+          grep -E 'changed=0 +unreachable=0 +failed=0' run2.log
+      - name: Check the service
+        run: |
+          systemctl is-active gwless
+          test "$(systemctl show -p User --value gwless)" = gwless
+          curl -sf localhost:8085/api/update/info | jq -e --arg v "$V" '.version == $v and .managed == "ansible"'
+          sudo test -f /var/lib/gwless/config.yaml
+          sudo test -f /var/lib/gwless/history.db
+          # Log in with the first password, then the in-app update must say no.
+          pw="$(sudo sed -n 's/^password: //p' /var/lib/gwless/initial-admin-password)"
+          h=(-H 'X-Gwless-Request: 1' -H 'Content-Type: application/json' -b jar -c jar)
+          curl -sf "${h[@]}" -d "$(jq -n --arg p "$pw" '{username: "admin", password: $p}')" localhost:8085/api/auth/login >/dev/null
+          test "$(curl -s -o /dev/null -w '%{http_code}' "${h[@]}" -X POST localhost:8085/api/update/apply)" = 409
+          sudo journalctl -u gwless --no-pager | tail -20

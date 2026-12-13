@@ -1,3 +1,11 @@
+## v0.5.0 — 2026-12-13
+
+- feat: Ansible role (`ansible/roles/gwless`) that installs a release tarball as its own `gwless` user, with the data on `/var/lib/gwless`. tryggvang-azure deploys it this way.
+- feat: `GWLESS_DATA_DIR` moves `config.yaml`, `history.db`, `oui.json` and `initial-admin-password` out of the code folder.
+- feat: `GWLESS_MANAGED` turns the in-app update and OS update off (they answer 409, and the page says who updates gwless). "Restart" then stops the service, and systemd starts it again.
+- feat: `reset-password.sh` also works in an Ansible install (`/opt/gwless/current/reset-password.sh`).
+- ci: the role is linted, and a fresh tarball is installed on the CI runner twice; the second run must change nothing.
+
 ## v0.4.0 — 2026-12-12
 
 - security: the dashboard always requires a login; the installer creates `admin` with a random password (upgrades: a login that was on keeps working, otherwise a new password is written to `/opt/gwless/initial-admin-password`)

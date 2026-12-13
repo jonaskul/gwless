@@ -1324,6 +1324,8 @@ tr.data-row.selected { background: rgba(88,166,255,0.07); }
     <div class="settings-section" data-tab="update" style="display:none">
       <div class="settings-section-title">Update</div>
       <div id="update-current-version" style="font-size:12px;color:var(--text-muted);margin-bottom:12px"></div>
+      <div id="update-managed" style="display:none;font-size:12px;color:var(--text-muted);margin-bottom:12px"></div>
+      <div id="update-controls">
       <div class="settings-test-row" style="margin-bottom:10px">
         <button class="btn-test" id="btn-check-update" onclick="checkForUpdate()">Check for update</button>
         <span id="update-check-result" class="test-result"></span>
@@ -1350,6 +1352,7 @@ tr.data-row.selected { background: rgba(88,166,255,0.07); }
         <span id="os-update-result" class="test-result"></span>
       </div>
       <div id="log-os-update" class="live-log" hidden></div>
+      </div>
     </div>
 
     <!-- Backup -->
@@ -2630,6 +2633,16 @@ async function openSettings() {
     if (el) el.textContent = 'Gwless v' + (d.version || '');
     const cv = document.getElementById('update-current-version');
     if (cv) cv.textContent = 'Installed: v' + (d.version || '');
+    // Installed and updated from outside (Ansible): no update buttons here.
+    const managed = document.getElementById('update-managed');
+    const controls = document.getElementById('update-controls');
+    if (managed && controls) {
+      managed.textContent = d.managed
+        ? 'Gwless and its OS packages are updated by ' + d.managed + ', not from this page.'
+        : '';
+      managed.style.display = d.managed ? '' : 'none';
+      controls.style.display = d.managed ? 'none' : '';
+    }
   }).catch(() => {});
   // Reset update panel state
   const remoteInfo = document.getElementById('update-remote-info');

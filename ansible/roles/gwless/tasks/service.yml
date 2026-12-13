@@ -1,0 +1,29 @@
+---
+- name: Start gwless at boot
+  ansible.builtin.systemd_service:
+    name: gwless
+    enabled: true
+    state: started
+    daemon_reload: true
+  when: not ansible_check_mode or gwless__unit_before.stat.exists
+
+- name: Restart now if anything changed
+  ansible.builtin.meta: flush_handlers
+
+- name: Wait for the page to answer
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ gwless_port }}/api/update/info"
+  register: gwless__info
+  until: gwless__info.status == 200
+  retries: 30
+  delay: 2
+  when: not ansible_check_mode
+
+- name: Check the version that runs
+  ansible.builtin.assert:
+    that:
+      - gwless__info.json.version == gwless_version
+      - gwless__info.json.managed == 'ansible'
+    fail_msg: "{{ gwless__info.json.version }} runs (managed: {{ gwless__info.json.managed }}), not {{ gwless_version }} from Ansible: see journalctl -u gwless"
+    success_msg: "gwless {{ gwless__info.json.version }} runs on port {{ gwless_port }}, updated by Ansible"
+  when: not ansible_check_mode

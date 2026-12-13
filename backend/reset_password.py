@@ -17,14 +17,15 @@ from pathlib import Path
 
 import yaml
 
-from . import auth
+from . import auth, paths
 
 
 def _config_file() -> Path:
-    for path in (Path("/opt/gwless/config.yaml"), Path("config.yaml")):
+    where = [paths.data_file("config.yaml")] if paths.DATA_DIR else [paths.data_file("config.yaml"), Path("config.yaml")]
+    for path in where:
         if path.exists():
             return path
-    sys.exit("No config.yaml found (looked in /opt/gwless and the current directory).")
+    sys.exit(f"No config.yaml found (looked in {' and '.join(str(p.parent) for p in where)}).")
 
 
 def _save(path: Path, cfg: dict) -> None:

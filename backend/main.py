@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import secrets
+import signal
 import subprocess
 import time
 import zipfile
@@ -28,6 +29,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, field_validator
 
 from . import auth
+from . import paths
 from .cache import TTLCache
 from . import history
 from .history import init_db, record_seen, get_device, get_recent_events, set_custom_name, get_all_custom_names
@@ -46,7 +48,9 @@ _history_last_ts: float = 0.0
 
 def _config_path() -> Path:
     """Return the writable config.yaml path."""
-    preferred = Path("/opt/gwless/config.yaml")
+    if paths.DATA_DIR:
+        return paths.data_file("config.yaml")
+    preferred = paths.data_file("config.yaml")
     if preferred.exists():
         return preferred
     local = Path("config.yaml")
@@ -60,10 +64,11 @@ def _config_path() -> Path:
 
 
 def _load_config() -> dict:
-    candidates = [
-        Path("/opt/gwless/config.yaml"),
-        Path("config.yaml"),
-    ]
+    candidates = (
+        [paths.data_file("config.yaml")]
+        if paths.DATA_DIR
+        else [paths.data_file("config.yaml"), Path("config.yaml")]
+    )
     for path in candidates:
         if path.exists():
             with open(path) as f:
@@ -903,11 +908,23 @@ def _read_changelog(max_entries: int = 3) -> str:
 
 @app.get("/api/update/info")
 async def update_info():
-    """Return current version and recent changelog entries."""
+    """Return current version, recent changelog entries and who updates gwless."""
     return {
         "version": _read_version(),
         "changelog": _read_changelog(max_entries=3),
+        # Set when installed and updated from outside (Ansible): the page
+        # then hides its update buttons.
+        "managed": paths.MANAGED or None,
     }
+
+
+def _refuse_when_managed() -> None:
+    """The in-app updates would fight whoever installs gwless (Ansible)."""
+    if paths.MANAGED:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Gwless is installed and updated by {paths.MANAGED}, not from the page.",
+        )
 
 
 @app.get("/api/update/check")
@@ -1201,7 +1218,12 @@ async def restart_service():
     """Schedule a service restart and return immediately."""
     async def _restart():
         await asyncio.sleep(0.3)
-        subprocess.Popen(["systemctl", "restart", "gwless"])
+        if paths.MANAGED:
+            # Not root there: stop cleanly, and systemd (Restart=always)
+            # starts it again.
+            os.kill(os.getpid(), signal.SIGTERM)
+        else:
+            subprocess.Popen(["systemctl", "restart", "gwless"])
     asyncio.create_task(_restart())
     return {"ok": True}
 
@@ -1210,7 +1232,7 @@ async def restart_service():
 # Update endpoint — downloads latest code from GitHub, restarts service
 # ---------------------------------------------------------------------------
 
-@app.post("/api/update/apply", dependencies=[Depends(_require_secret)])
+@app.post("/api/update/apply", dependencies=[Depends(_require_secret), Depends(_refuse_when_managed)])
 async def update_apply():
     """Run update.sh inside the container and stream output as SSE."""
     script = Path(__file__).parent.parent / "update.sh"
@@ -1269,7 +1291,7 @@ async def update_apply():
     )
 
 
-@app.post("/api/update/os", dependencies=[Depends(_require_secret)])
+@app.post("/api/update/os", dependencies=[Depends(_require_secret), Depends(_refuse_when_managed)])
 async def update_os():
     """Run apt-get update + upgrade inside the container and stream output as SSE."""
 
