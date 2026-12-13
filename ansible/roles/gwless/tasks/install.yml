@@ -140,3 +140,12 @@
     state: link
     force: true  # in a check run the release is not unpacked yet
   notify: Restart gwless
+
+# The lockout help (login page, README) names this path, as install.sh has
+# it; the script finds its release through the link.
+- name: Put reset-password.sh where the login page says it is
+  ansible.builtin.file:
+    src: current/reset-password.sh
+    dest: "{{ gwless_root }}/reset-password.sh"
+    state: link
+    force: true  # in a check run the release is not unpacked yet

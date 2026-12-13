@@ -83,7 +83,7 @@ ansible-playbook playbook.yml --check --diff   # what would change
 ansible-playbook playbook.yml
 ```
 
-Installed this way (`GWLESS_MANAGED=ansible` in `/etc/gwless/env`), the in-app update and **Update OS packages** are off: a new version is a new `gwless_version`, and Debian's security updates install by themselves (unattended-upgrades). The data is in `/var/lib/gwless` (`GWLESS_DATA_DIR`). The first password is in `/var/lib/gwless/initial-admin-password`. To reset the login, run `pct exec <CTID> -- bash /opt/gwless/current/reset-password.sh`.
+Installed this way (`GWLESS_MANAGED=ansible` in `/etc/gwless/env`), the in-app update and **Update OS packages** are off: a new version is a new `gwless_version`, and Debian's security updates install by themselves (unattended-upgrades). The data is in `/var/lib/gwless` (`GWLESS_DATA_DIR`). The first password is in `/var/lib/gwless/initial-admin-password`. To reset the login, run `pct exec <CTID> -- bash /opt/gwless/reset-password.sh`, the same as for the installer's container.
 
 In the lab, tryggvang-azure's `proxmox` workflow runs this role, from the tag of the release it installs.
 

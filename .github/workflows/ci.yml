@@ -81,6 +81,7 @@ jobs:
           curl -sf localhost:8085/api/update/info | jq -e --arg v "$V" '.version == $v and .managed == "ansible"'
           sudo test -f /var/lib/gwless/config.yaml
           sudo test -f /var/lib/gwless/history.db
+          test "$(readlink -f /opt/gwless/reset-password.sh)" = "$(readlink -f /opt/gwless/current)/reset-password.sh"
           # Log in with the first password, then the in-app update must say no.
           pw="$(sudo sed -n 's/^password: //p' /var/lib/gwless/initial-admin-password)"
           h=(-H 'X-Gwless-Request: 1' -H 'Content-Type: application/json' -b jar -c jar)

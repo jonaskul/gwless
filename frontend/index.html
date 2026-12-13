@@ -950,8 +950,10 @@ tr.data-row.selected { background: rgba(88,166,255,0.07); }
     <details id="login-help">
       <summary>First login or forgot the password?</summary>
       <p>After a new install, or the update to v0.4.0, the first password is in
-        <code>/opt/gwless/initial-admin-password</code> (the installer also printed it). To read it, or to set a new one, run on the Proxmox host:</p>
-      <p><code>pct exec &lt;CTID&gt; -- cat /opt/gwless/initial-admin-password</code></p>
+        <code>/opt/gwless/initial-admin-password</code> (the installer also printed it), or in
+        <code>/var/lib/gwless/initial-admin-password</code> when Ansible installed gwless. To read it, or to set a new one, run on the Proxmox host:</p>
+      <p><code>pct exec &lt;CTID&gt; -- cat /opt/gwless/initial-admin-password</code><br>
+        <code>pct exec &lt;CTID&gt; -- cat /var/lib/gwless/initial-admin-password</code> (Ansible)</p>
       <p><code>pct exec &lt;CTID&gt; -- bash /opt/gwless/reset-password.sh</code></p>
     </details>
   </div>
