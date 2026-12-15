@@ -95,7 +95,9 @@ The role can give gwless its login password and its Sophos and UniFi accounts, f
 | `gwless_sophos.host` / `.username` / `.password` | `GWLESS_SOPHOS_HOST` / `_USERNAME` / `_PASSWORD` | The Sophos XGS (SSH and XML API) |
 | `gwless_unifi.host` / `.username` / `.password` | `GWLESS_UNIFI_HOST` / `_USERNAME` / `_PASSWORD` | The UniFi controller |
 
-A value given this way wins over what the page saved. The page shows the field locked, and it is never written to `config.yaml` or put in a backup. To change it, change it where it comes from and run the role again. A value left empty is set on the page as before. With `gwless_password` set, `reset-password.sh` refuses and points there instead.
+A value given this way wins over what the page saved. The page shows the field locked. A Sophos or UniFi value is never written to `config.yaml` or put in a backup; the login password is kept there only as its scrypt hash, as a password set on the page is. With the Sophos password given, the older `sophos.api_password` is emptied, so the XML API uses the same password. To change a value, change it where it comes from and run the role again. A value left empty is set on the page: if it was given before, the field is then empty until it is filled in again there, while the login keeps the last password given. `GWLESS_PASSWORD` must be at least 8 characters, or gwless does not start. With `gwless_password` set, `reset-password.sh` refuses and points there instead.
+
+The values go into `/etc/gwless/env` as they are, so the role refuses one with a line break, a quote (`'` or `"`) or a backslash.
 
 In the lab, tryggvang-azure's `proxmox` workflow runs this role, from the tag of the release it installs.
 

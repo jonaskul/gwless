@@ -5,6 +5,22 @@
     fail_msg: "gwless_version should look like 0.4.0, not {{ gwless_version }}"
     quiet: true
 
+# /etc/gwless/env is read by systemd (and reset-password.sh) as plain lines:
+# a value must stay on one line, and quotes and backslashes would be read
+# as quoting there rather than as part of the secret.
+- name: Check the values for /etc/gwless/env
+  ansible.builtin.assert:
+    that: gwless__env_values | select('search', '[\n\r\'"\\\\]') | list | length == 0
+    fail_msg: "A gwless password, account or gwless_env value has a line break, a quote or a backslash: /etc/gwless/env cannot hold it as it is"
+    quiet: true
+  vars:
+    gwless__env_values: >-
+      {{ [gwless_password | string]
+         + ((gwless_sophos | default({})).values() | map('string') | list)
+         + ((gwless_unifi | default({})).values() | map('string') | list)
+         + (gwless_env.values() | map('string') | list) }}
+  no_log: true
+
 - name: Get the release tarball
   ansible.builtin.import_tasks: fetch.yml
   tags: [gwless, fetch]

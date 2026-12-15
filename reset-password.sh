@@ -12,7 +12,13 @@ run=()
 # Installed by Ansible: its own Python, the data folder from the service's
 # environment, and run as the service's user so the files stay its own.
 if [[ -f /etc/gwless/env ]]; then
-    set -a; . /etc/gwless/env; set +a
+    # Only the names this needs, taken as plain text: the file is not run as
+    # a shell script, so a secret with $, ` or spaces in it stays as it is.
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        case "$line" in
+            GWLESS_DATA_DIR=*|GWLESS_MANAGED=*|GWLESS_PASSWORD=*) export "$line" ;;
+        esac
+    done < /etc/gwless/env
     [[ -x .venv/bin/python ]] && python=.venv/bin/python
     id gwless &>/dev/null && run=(runuser -u gwless --preserve-environment --)
 fi

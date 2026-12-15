@@ -113,3 +113,38 @@ def test_reset_password_refuses_when_set_in_code(tmp_path):
     r = subprocess.run([sys.executable, "-m", "backend.reset_password"], cwd=root, env=env,
                        capture_output=True, text=True)
     assert r.returncode != 0 and "GWLESS_PASSWORD" in r.stderr
+
+
+def test_sophos_password_from_the_environment_empties_api_password(monkeypatch):
+    import backend.env_config as env_config
+    monkeypatch.setenv("GWLESS_SOPHOS_PASSWORD", "sophos-secret")
+    cfg = {"sophos": {"password": "old", "api_password": "old-api"}}
+    env_config.apply(cfg)
+    assert cfg["sophos"] == {"password": "sophos-secret", "api_password": ""}
+    assert "api_password" not in env_config.for_disk(cfg)["sophos"]
+
+    monkeypatch.delenv("GWLESS_SOPHOS_PASSWORD")
+    cfg = {"sophos": {"password": "old", "api_password": "old-api"}}
+    assert env_config.apply(cfg)["sophos"]["api_password"] == "old-api"
+
+
+def test_short_login_password_from_the_environment_is_refused(monkeypatch):
+    monkeypatch.setenv("GWLESS_PASSWORD", "short")
+    with pytest.raises(SystemExit, match="GWLESS_PASSWORD"):
+        main._ensure_login()
+
+
+def test_reset_password_script_reads_the_env_file_as_text(tmp_path):
+    """reset-password.sh must not run /etc/gwless/env as shell code."""
+    root = Path(__file__).resolve().parent.parent
+    script = (root / "reset-password.sh").read_text()
+    start = script.index("    while IFS= read -r line")
+    loop = script[start:script.index("done < /etc/gwless/env") + len("done")]
+    marker = tmp_path / "ran"
+    env_file = tmp_path / "env"
+    env_file.write_text(f"GWLESS_DATA_DIR=/x y\nGWLESS_PASSWORD=a$(touch {marker})`touch {marker}` b\nOTHER=1\n")
+    out = subprocess.run(
+        ["bash", "-c", f'set -euo pipefail\n{loop} < "$1"\nprintf "%s|%s|%s" "$GWLESS_DATA_DIR" "$GWLESS_PASSWORD" "${{OTHER:-}}"',
+         "_", str(env_file)], capture_output=True, text=True, check=True).stdout
+    assert out == f"/x y|a$(touch {marker})`touch {marker}` b|"
+    assert not marker.exists()

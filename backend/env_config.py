@@ -6,7 +6,8 @@ the same way as every other app's. A setting that is given here:
 
   - is used whatever config.yaml says,
   - is shown on the page as set in code, and cannot be changed there,
-  - is never written to config.yaml (nor to a backup).
+  - is never written to config.yaml (nor to a backup); the login password
+    is kept there only as its hash, the same as one set on the page.
 
 A setting that is not given is set on the page as before, so an install
 without these (install.sh) works as it always did.
@@ -24,6 +25,13 @@ FIELDS: dict[str, tuple[str, str]] = {
     "GWLESS_UNIFI_HOST": ("unifi", "host"),
     "GWLESS_UNIFI_USERNAME": ("unifi", "username"),
     "GWLESS_UNIFI_PASSWORD": ("unifi", "password"),
+}
+
+# Settings that are emptied (and not written) when the one named is given:
+# sophos.api_password would otherwise win over GWLESS_SOPHOS_PASSWORD for the
+# XML API, and keep an old password alive in config.yaml.
+CLEARED_BY: dict[str, tuple[str, str]] = {
+    "GWLESS_SOPHOS_PASSWORD": ("sophos", "api_password"),
 }
 
 # The dashboard login's password; the username stays as it is (admin).
@@ -52,17 +60,23 @@ def locked_names() -> list[str]:
     return sorted(names)
 
 
+def _cleared() -> list[tuple[str, str]]:
+    return [path for name, path in CLEARED_BY.items() if _env(name)]
+
+
 def apply(cfg: dict) -> dict:
     """Put the environment's settings into cfg (in place) and return it."""
     for (section, key), value in locked().items():
         cfg.setdefault(section, {})[key] = value
+    for section, key in _cleared():
+        cfg.setdefault(section, {})[key] = ""
     return cfg
 
 
 def for_disk(cfg: dict) -> dict:
     """A copy of cfg without the settings that come from the environment."""
     out = copy.deepcopy(cfg)
-    for section, key in locked():
+    for section, key in [*locked(), *_cleared()]:
         if isinstance(out.get(section), dict):
             out[section].pop(key, None)
     return out

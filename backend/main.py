@@ -125,6 +125,9 @@ def _ensure_login() -> None:
     # GWLESS_PASSWORD (Ansible) is the password: a different one in
     # config.yaml is replaced, which also ends every session made with it.
     env_password = env_config.login_password()
+    if env_password and len(env_password) < auth.MIN_PASSWORD_LENGTH:
+        raise SystemExit(f"{env_config.PASSWORD_ENV} must be at least "
+                         f"{auth.MIN_PASSWORD_LENGTH} characters")
     if env_password and not auth.verify_password(env_password, CONFIG["app"].get("auth_password_hash", "")):
         auth.set_password(CONFIG, env_password)
         changed, created = True, ""
