@@ -85,6 +85,18 @@ ansible-playbook playbook.yml
 
 Installed this way (`GWLESS_MANAGED=ansible` in `/etc/gwless/env`), the in-app update and **Update OS packages** are off: a new version is a new `gwless_version`, and Debian's security updates install by themselves (unattended-upgrades). The data is in `/var/lib/gwless` (`GWLESS_DATA_DIR`). The first password is in `/var/lib/gwless/initial-admin-password`. To reset the login, run `pct exec <CTID> -- bash /opt/gwless/reset-password.sh`, the same as for the installer's container.
 
+#### Login and accounts set in code
+
+The role can give gwless its login password and its Sophos and UniFi accounts, for example from CI secrets. Each one is optional:
+
+| Role variable | Environment (`/etc/gwless/env`) | What |
+|---|---|---|
+| `gwless_password` | `GWLESS_PASSWORD` | The dashboard password (user `admin`) |
+| `gwless_sophos.host` / `.username` / `.password` | `GWLESS_SOPHOS_HOST` / `_USERNAME` / `_PASSWORD` | The Sophos XGS (SSH and XML API) |
+| `gwless_unifi.host` / `.username` / `.password` | `GWLESS_UNIFI_HOST` / `_USERNAME` / `_PASSWORD` | The UniFi controller |
+
+A value given this way wins over what the page saved. The page shows the field locked, and it is never written to `config.yaml` or put in a backup. To change it, change it where it comes from and run the role again. A value left empty is set on the page as before. With `gwless_password` set, `reset-password.sh` refuses and points there instead.
+
 In the lab, tryggvang-azure's `proxmox` workflow runs this role, from the tag of the release it installs.
 
 ---

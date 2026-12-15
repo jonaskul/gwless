@@ -12,6 +12,7 @@ Proxmox host: pct exec <CTID> -- bash /opt/gwless/reset-password.sh
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
@@ -44,6 +45,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--if-unset", action="store_true",
                     help="only create a login if there is none yet; otherwise change nothing")
     args = ap.parse_args(argv)
+
+    if os.environ.get("GWLESS_PASSWORD", "").strip() and not args.if_unset:
+        sys.exit("The login password is set by GWLESS_PASSWORD (installed by Ansible): change the "
+                 "GitHub secret GWLESS_PASSWORD and run the proxmox workflow with Apply instead.")
 
     path = _config_file()
     with open(path) as f:

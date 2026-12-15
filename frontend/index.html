@@ -2616,6 +2616,24 @@ async function openSettings() {
     document.getElementById('a-secret').value   = sessionStorage.getItem('gwlessSecret') || '';
     document.getElementById('a-auth-user').value = a.auth_username || '';
     document.getElementById('a-auth-pass').value = '';
+
+    // Set in code (GWLESS_* in the environment, from Ansible): shown, not editable.
+    const locked = new Set(cfg.locked || []);
+    const lockFields = {
+      'sophos.host': 's-host', 'sophos.username': 's-user', 'sophos.password': 's-pass',
+      'unifi.host': 'u-host', 'unifi.username': 'u-user', 'unifi.password': 'u-pass',
+      'app.auth_password': 'a-auth-pass',
+    };
+    for (const [key, id] of Object.entries(lockFields)) {
+      const el = document.getElementById(id);
+      if (!el) continue;
+      const on = locked.has(key);
+      el.disabled = on;
+      el.title = on ? 'Set in code (Ansible): change it there' : '';
+      if (id === 'a-auth-pass') {
+        el.placeholder = on ? 'set in code (GWLESS_PASSWORD)' : 'new password — blank keeps the current one';
+      }
+    }
   } catch (e) {
     console.error('Failed to load config:', e);
   }

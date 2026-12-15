@@ -49,3 +49,67 @@ def test_reset_password_uses_the_data_dir(tmp_path):
     assert "password:" in out
     assert (tmp_path / "initial-admin-password").exists()
     assert "auth_password_hash" in (tmp_path / "config.yaml").read_text()
+
+
+ENV = {
+    "GWLESS_SOPHOS_HOST": "10.0.0.1",
+    "GWLESS_SOPHOS_PASSWORD": "sophos-secret",
+    "GWLESS_UNIFI_PASSWORD": "unifi-secret",
+}
+
+
+def test_settings_from_the_environment_win_and_are_not_saved(client, monkeypatch, tmp_path):
+    import backend.env_config as env_config
+    for k, v in ENV.items():
+        monkeypatch.setenv(k, v)
+    env_config.apply(main.CONFIG)
+    (tmp_path / "config.yaml").write_text("")
+
+    cfg = client.get("/api/config").json()
+    assert cfg["locked"] == ["sophos.host", "sophos.password", "unifi.password"]
+    assert cfg["sophos"]["host"] == "10.0.0.1"
+    assert cfg["sophos"]["password"] != "sophos-secret"  # masked as always
+
+    # The page sends other values: the environment's stay, and none is written.
+    cfg["sophos"]["host"] = "evil.example"
+    cfg["sophos"]["password"] = "typed-on-the-page"
+    cfg.pop("locked")
+    assert client.post("/api/config", json=cfg).status_code == 200
+    assert main.CONFIG["sophos"]["host"] == "10.0.0.1"
+    assert main.CONFIG["sophos"]["password"] == "sophos-secret"
+    on_disk = (tmp_path / "config.yaml").read_text()
+    for secret in ("10.0.0.1", "sophos-secret", "unifi-secret", "evil.example", "typed-on-the-page"):
+        assert secret not in on_disk
+
+    backup = client.get("/api/backup").content
+    import io, zipfile
+    zipped = zipfile.ZipFile(io.BytesIO(backup)).read("config.yaml").decode()
+    assert "sophos-secret" not in zipped and "unifi-secret" not in zipped
+
+
+def test_login_password_from_the_environment(client, monkeypatch, tmp_path):
+    import backend.auth as auth
+    monkeypatch.setenv("GWLESS_PASSWORD", "from-github-secret")
+    (tmp_path / "config.yaml").write_text("")
+    monkeypatch.setattr(main, "_config_path", lambda: tmp_path / "config.yaml")
+    old_key = main.CONFIG["app"]["session_key"]
+    main._ensure_login()
+    assert auth.verify_password("from-github-secret", main.CONFIG["app"]["auth_password_hash"])
+    assert main.CONFIG["app"]["session_key"] != old_key  # old sessions end
+    assert client.get("/api/config").status_code == 401
+    assert client.post("/api/auth/login", json={"username": "admin", "password": "from-github-secret"}).status_code == 200
+
+    cfg = client.get("/api/config").json()
+    assert "app.auth_password" in cfg["locked"]
+    cfg.pop("locked")
+    cfg["app"]["auth_password"] = "another-password"
+    assert client.post("/api/config", json=cfg).status_code == 409
+
+
+def test_reset_password_refuses_when_set_in_code(tmp_path):
+    (tmp_path / "config.yaml").write_text("app: {}\n")
+    env = {**os.environ, "GWLESS_DATA_DIR": str(tmp_path), "GWLESS_PASSWORD": "x" * 12}
+    root = Path(__file__).resolve().parent.parent
+    r = subprocess.run([sys.executable, "-m", "backend.reset_password"], cwd=root, env=env,
+                       capture_output=True, text=True)
+    assert r.returncode != 0 and "GWLESS_PASSWORD" in r.stderr

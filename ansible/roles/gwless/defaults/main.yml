@@ -24,6 +24,24 @@ gwless_port: 8080
 # Releases kept on the server besides the one running (to go back to).
 gwless_keep_releases: 2
 
+# The dashboard login's password (user admin). Empty: a random one is made
+# once and written to initial-admin-password, and it is changed on the page.
+# Set: it is the password, and the page cannot change it. Pass it from a
+# vault or a CI secret.
+gwless_password: ""
+
+# The accounts gwless reads, from a vault or CI secrets. A value given here
+# wins over the page, is shown there as set in code, and is never written to
+# config.yaml; an empty one is set on the page as before.
+gwless_sophos:
+  host: ""
+  username: ""
+  password: ""
+gwless_unifi:
+  host: ""
+  username: ""
+  password: ""
+
 # More environment for the service.
 gwless_env: {}
 

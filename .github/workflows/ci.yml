@@ -88,3 +88,15 @@ jobs:
           curl -sf "${h[@]}" -d "$(jq -n --arg p "$pw" '{username: "admin", password: $p}')" localhost:8085/api/auth/login >/dev/null
           test "$(curl -s -o /dev/null -w '%{http_code}' "${h[@]}" -X POST localhost:8085/api/update/apply)" = 409
           sudo journalctl -u gwless --no-pager | tail -20
+      - name: Login and accounts set in code
+        run: |
+          cd ansible
+          ansible-playbook tests/localhost.yml -e version=$V -e tarball=$PWD/../dist/gwless-$V.tar.gz \
+            -e '{"gwless_password": "ci-password-from-code", "gwless_sophos": {"host": "192.0.2.1", "username": "", "password": "ci-sophos"}}'
+          for i in $(seq 30); do curl -sf localhost:8085/api/update/info >/dev/null && break; sleep 1; done
+          h=(-H 'X-Gwless-Request: 1' -H 'Content-Type: application/json' -b jar2 -c jar2)
+          curl -sf "${h[@]}" -d '{"username": "admin", "password": "ci-password-from-code"}' localhost:8085/api/auth/login >/dev/null
+          curl -sf "${h[@]}" localhost:8085/api/config | jq -e '.locked == ["app.auth_password", "sophos.host", "sophos.password"] and .sophos.host == "192.0.2.1"'
+          # Never on disk: config.yaml has no sophos password, and the first-password file is gone.
+          ! sudo grep -q ci-sophos /var/lib/gwless/config.yaml
+          ! sudo test -e /var/lib/gwless/initial-admin-password

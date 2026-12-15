@@ -71,6 +71,7 @@
     owner: root
     group: "{{ gwless_user }}"
     mode: "0640"
+  diff: false  # holds the passwords
   notify: Restart gwless
 
 # The settings are made on the page and kept in config.yaml on the data
@@ -107,7 +108,7 @@
   register: gwless__login
   changed_when: "'password:' in gwless__login.stdout"
   no_log: true  # prints the new password
-  when: gwless__unpacked.stat.exists and not ansible_check_mode
+  when: gwless__unpacked.stat.exists and not ansible_check_mode and not gwless_password
 
 - name: Say where the first password is
   ansible.builtin.debug:
