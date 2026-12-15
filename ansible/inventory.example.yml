@@ -1,0 +1,10 @@
+---
+# Copy to inventory.yml (not committed) and fill in. In the lab, gwless is
+# installed by tryggvang-azure's proxmox workflow instead.
+gwless:
+  hosts:
+    gwless-lxc:
+      ansible_host: 192.0.2.30
+      ansible_user: root
+  vars:
+    gwless_version: "0.4.0"

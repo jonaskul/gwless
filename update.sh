@@ -11,6 +11,12 @@ set -euo pipefail
 # Braces: bash reads the whole script before running it, so unpacking a new
 # update.sh over this one mid-run cannot change what runs.
 {
+# Installed by Ansible: a new version is a new gwless_version there instead.
+if [ -f /etc/gwless/env ]; then
+    echo "ERROR: this gwless is installed and updated by Ansible (/etc/gwless/env): nothing was changed"
+    exit 1
+fi
+
 GWLESS_REPO="https://github.com/jonaskul/gwless"
 GWLESS_DIR="/opt/gwless"
 CONFIG_FILE="${GWLESS_DIR}/config.yaml"

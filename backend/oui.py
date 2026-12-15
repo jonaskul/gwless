@@ -11,11 +11,13 @@ from typing import Optional, Tuple
 import requests
 import urllib3
 
+from . import paths
+
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 logger = logging.getLogger(__name__)
 
-OUI_PATH = Path("/opt/gwless/oui.json")
+OUI_PATH = paths.data_file("oui.json")
 
 # Primary: IEEE standards body — always available, no auth required
 _IEEE_CSV_URL = "https://standards-oui.ieee.org/oui/oui.csv"

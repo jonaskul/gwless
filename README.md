@@ -72,9 +72,40 @@ The installer prompts for optional customisation (CT ID, RAM, disk, bridge), the
 
 Open the dashboard URL, click **⚙ Settings**, enter your UniFi and Sophos credentials, and use the **Test** buttons before saving.
 
+### With Ansible (no installer)
+
+`ansible/roles/gwless` installs a release into an existing Debian 13 machine or container, the same way as [dynet-watch](https://github.com/jonaskul/dynet-watch): the tarball is downloaded on the machine running Ansible, checked against its `.sha256` and copied over. Each release gets its own folder and Python environment under `/opt/gwless/releases/`, and `/opt/gwless/current` points at the one that runs. The service runs as its own user `gwless`, not root. It may bind UDP 514 for syslog and write nothing but `/var/lib/gwless`.
+
+```bash
+cd ansible
+cp inventory.example.yml inventory.yml         # fill in the host and gwless_version
+ansible-playbook playbook.yml --check --diff   # what would change
+ansible-playbook playbook.yml
+```
+
+Installed this way (`GWLESS_MANAGED=ansible` in `/etc/gwless/env`), the in-app update and **Update OS packages** are off: a new version is a new `gwless_version`, and Debian's security updates install by themselves (unattended-upgrades). The data is in `/var/lib/gwless` (`GWLESS_DATA_DIR`). The first password is in `/var/lib/gwless/initial-admin-password`. To reset the login, run `pct exec <CTID> -- bash /opt/gwless/reset-password.sh`, the same as for the installer's container.
+
+#### Login and accounts set in code
+
+The role can give gwless its login password and its Sophos and UniFi accounts, for example from CI secrets. Each one is optional:
+
+| Role variable | Environment (`/etc/gwless/env`) | What |
+|---|---|---|
+| `gwless_password` | `GWLESS_PASSWORD` | The dashboard password (user `admin`) |
+| `gwless_sophos.host` / `.username` / `.password` | `GWLESS_SOPHOS_HOST` / `_USERNAME` / `_PASSWORD` | The Sophos XGS (SSH and XML API) |
+| `gwless_unifi.host` / `.username` / `.password` | `GWLESS_UNIFI_HOST` / `_USERNAME` / `_PASSWORD` | The UniFi controller |
+
+A value given this way wins over what the page saved. The page shows the field locked. A Sophos or UniFi value is never written to `config.yaml` or put in a backup; the login password is kept there only as its scrypt hash, as a password set on the page is. With the Sophos password given, the older `sophos.api_password` is emptied, so the XML API uses the same password. To change a value, change it where it comes from and run the role again. A value left empty is set on the page: if it was given before, the field is then empty until it is filled in again there, while the login keeps the last password given. `GWLESS_PASSWORD` must be at least 8 characters, or gwless does not start. With `gwless_password` set, `reset-password.sh` refuses and points there instead.
+
+The values go into `/etc/gwless/env` as they are, so the role refuses one with a line break, a quote (`'` or `"`) or a backslash.
+
+In the lab, tryggvang-azure's `proxmox` workflow runs this role, from the tag of the release it installs.
+
 ---
 
 ## Updating
+
+Installed with Ansible? Then change `gwless_version` instead: the steps below are for the installer's container.
 
 ### In-app (recommended)
 
@@ -298,7 +329,7 @@ All settings can be managed from the **⚙ Settings** panel. Direct file referen
 
 ## Persistent Data
 
-Stored in `/opt/gwless/` — never overwritten by updates:
+Stored in `/opt/gwless/` (installer) or `/var/lib/gwless/` (Ansible, `GWLESS_DATA_DIR`), never overwritten by updates:
 
 | File | Purpose |
 |------|---------|

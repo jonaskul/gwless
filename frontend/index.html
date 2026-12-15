@@ -950,8 +950,10 @@ tr.data-row.selected { background: rgba(88,166,255,0.07); }
     <details id="login-help">
       <summary>First login or forgot the password?</summary>
       <p>After a new install, or the update to v0.4.0, the first password is in
-        <code>/opt/gwless/initial-admin-password</code> (the installer also printed it). To read it, or to set a new one, run on the Proxmox host:</p>
-      <p><code>pct exec &lt;CTID&gt; -- cat /opt/gwless/initial-admin-password</code></p>
+        <code>/opt/gwless/initial-admin-password</code> (the installer also printed it), or in
+        <code>/var/lib/gwless/initial-admin-password</code> when Ansible installed gwless. To read it, or to set a new one, run on the Proxmox host:</p>
+      <p><code>pct exec &lt;CTID&gt; -- cat /opt/gwless/initial-admin-password</code><br>
+        <code>pct exec &lt;CTID&gt; -- cat /var/lib/gwless/initial-admin-password</code> (Ansible)</p>
       <p><code>pct exec &lt;CTID&gt; -- bash /opt/gwless/reset-password.sh</code></p>
     </details>
   </div>
@@ -1324,6 +1326,8 @@ tr.data-row.selected { background: rgba(88,166,255,0.07); }
     <div class="settings-section" data-tab="update" style="display:none">
       <div class="settings-section-title">Update</div>
       <div id="update-current-version" style="font-size:12px;color:var(--text-muted);margin-bottom:12px"></div>
+      <div id="update-managed" style="display:none;font-size:12px;color:var(--text-muted);margin-bottom:12px"></div>
+      <div id="update-controls">
       <div class="settings-test-row" style="margin-bottom:10px">
         <button class="btn-test" id="btn-check-update" onclick="checkForUpdate()">Check for update</button>
         <span id="update-check-result" class="test-result"></span>
@@ -1350,6 +1354,7 @@ tr.data-row.selected { background: rgba(88,166,255,0.07); }
         <span id="os-update-result" class="test-result"></span>
       </div>
       <div id="log-os-update" class="live-log" hidden></div>
+      </div>
     </div>
 
     <!-- Backup -->
@@ -2611,6 +2616,24 @@ async function openSettings() {
     document.getElementById('a-secret').value   = sessionStorage.getItem('gwlessSecret') || '';
     document.getElementById('a-auth-user').value = a.auth_username || '';
     document.getElementById('a-auth-pass').value = '';
+
+    // Set in code (GWLESS_* in the environment, from Ansible): shown, not editable.
+    const locked = new Set(cfg.locked || []);
+    const lockFields = {
+      'sophos.host': 's-host', 'sophos.username': 's-user', 'sophos.password': 's-pass',
+      'unifi.host': 'u-host', 'unifi.username': 'u-user', 'unifi.password': 'u-pass',
+      'app.auth_password': 'a-auth-pass',
+    };
+    for (const [key, id] of Object.entries(lockFields)) {
+      const el = document.getElementById(id);
+      if (!el) continue;
+      const on = locked.has(key);
+      el.disabled = on;
+      el.title = on ? 'Set in code (Ansible): change it there' : '';
+      if (id === 'a-auth-pass') {
+        el.placeholder = on ? 'set in code (GWLESS_PASSWORD)' : 'new password — blank keeps the current one';
+      }
+    }
   } catch (e) {
     console.error('Failed to load config:', e);
   }
@@ -2630,6 +2653,16 @@ async function openSettings() {
     if (el) el.textContent = 'Gwless v' + (d.version || '');
     const cv = document.getElementById('update-current-version');
     if (cv) cv.textContent = 'Installed: v' + (d.version || '');
+    // Installed and updated from outside (Ansible): no update buttons here.
+    const managed = document.getElementById('update-managed');
+    const controls = document.getElementById('update-controls');
+    if (managed && controls) {
+      managed.textContent = d.managed
+        ? 'Gwless and its OS packages are updated by ' + d.managed + ', not from this page.'
+        : '';
+      managed.style.display = d.managed ? '' : 'none';
+      controls.style.display = d.managed ? 'none' : '';
+    }
   }).catch(() => {});
   // Reset update panel state
   const remoteInfo = document.getElementById('update-remote-info');

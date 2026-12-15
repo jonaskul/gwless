@@ -1,0 +1,77 @@
+---
+# Runs on the machine running Ansible: the GitHub token never reaches the
+# server, and the server needs no route to GitHub.
+- name: Name the tarball
+  ansible.builtin.set_fact:
+    gwless__name: "gwless-{{ gwless_version }}"
+    gwless__tarball: >-
+      {{ gwless_tarball
+         if gwless_tarball
+         else gwless_download_dir ~ '/gwless-' ~ gwless_version ~ '.tar.gz' }}
+
+- name: Download the release from GitHub
+  when: not gwless_tarball
+  delegate_to: localhost
+  run_once: true
+  become: false
+  check_mode: false  # a download into the cache changes nothing on the server
+  block:
+    - name: Make the download folder
+      ansible.builtin.file:
+        path: "{{ gwless_download_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Look up release v{{ gwless_version }}
+      ansible.builtin.uri:
+        url: "https://api.github.com/repos/{{ gwless_repo }}/releases/tags/v{{ gwless_version }}"
+        headers: "{{ gwless__github_headers | combine({'Accept': 'application/vnd.github+json'}) }}"
+      register: gwless__release
+      no_log: "{{ gwless_github_token | length > 0 }}"
+
+    - name: Find the tarball and its checksum in the release
+      ansible.builtin.set_fact:
+        gwless__assets: "{{ gwless__release.json.assets | items2dict(key_name='name', value_name='url') }}"
+
+    - name: Check the release has both
+      ansible.builtin.assert:
+        that:
+          - (gwless__name ~ '.tar.gz') in gwless__assets
+          - (gwless__name ~ '.tar.gz.sha256') in gwless__assets
+        fail_msg: "Release v{{ gwless_version }} has no {{ gwless__name }}.tar.gz and .sha256: did its Release workflow finish?"
+        quiet: true
+
+    # GitHub answers an asset with a redirect to signed storage; the token
+    # must not follow it there, so the redirect is taken by hand.
+    - name: Ask GitHub where the files are
+      ansible.builtin.uri:
+        url: "{{ gwless__assets[item] }}"
+        headers: "{{ gwless__github_headers | combine({'Accept': 'application/octet-stream'}) }}"
+        follow_redirects: none
+        status_code: [302]
+      loop:
+        - "{{ gwless__name }}.tar.gz"
+        - "{{ gwless__name }}.tar.gz.sha256"
+      register: gwless__where
+      no_log: "{{ gwless_github_token | length > 0 }}"
+
+    - name: Download the tarball and its checksum
+      ansible.builtin.get_url:
+        url: "{{ item.location }}"
+        dest: "{{ gwless_download_dir }}/{{ item.item }}"
+        mode: "0600"
+      loop: "{{ gwless__where.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Check the tarball against its checksum
+      ansible.builtin.stat:
+        path: "{{ gwless__tarball }}"
+        checksum_algorithm: sha256
+      register: gwless__stat
+
+    - name: Compare checksums
+      ansible.builtin.assert:
+        that: gwless__stat.stat.checksum == lookup('file', gwless__tarball ~ '.sha256').split()[0]
+        fail_msg: "{{ gwless__tarball }} does not match its .sha256: delete both and run again"
+        quiet: true
