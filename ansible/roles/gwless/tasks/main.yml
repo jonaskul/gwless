@@ -10,8 +10,12 @@
 # as quoting there rather than as part of the secret.
 - name: Check the values for /etc/gwless/env
   ansible.builtin.assert:
-    that: gwless__env_values | select('search', '[\n\r\'"\\\\]') | list | length == 0
-    fail_msg: "A gwless password, account or gwless_env value has a line break, a quote or a backslash: /etc/gwless/env cannot hold it as it is"
+    that:
+      - gwless__env_values | select('search', '[\n\r\'"\\\\]') | list | length == 0
+      # gwless refuses a shorter one at start (and systemd would restart it
+      # in a loop), so it is refused here instead.
+      - gwless_password | length == 0 or gwless_password | length >= 8
+    fail_msg: "A gwless password, account or gwless_env value has a line break, a quote or a backslash, or gwless_password is shorter than 8 characters"
     quiet: true
   vars:
     gwless__env_values: >-
