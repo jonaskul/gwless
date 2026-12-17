@@ -1158,8 +1158,8 @@ tr.data-row.selected { background: rgba(88,166,255,0.07); }
         <div style="background:rgba(210,153,34,0.12);border:1px solid rgba(210,153,34,0.3);border-radius:6px;padding:8px 12px;font-size:12px;color:var(--amber);margin-bottom:10px">
           ⚠ SSH requires a full admin account with access to the advanced shell.
           A read-only API account is sufficient without SSH.
-          With SSH on, the firewall's ARP table is read every 2 minutes, which also finds
-          hosts with an address set on the host itself (no DHCP lease or reservation).
+          With SSH on, the firewall's ARP table is read every 2 minutes (one admin login each
+          time), which also finds hosts with an address set on the host itself (no DHCP lease or reservation).
         </div>
         <div class="settings-row single">
           <div class="settings-field">
@@ -1923,7 +1923,7 @@ function buildPanelContent(c) {
       </div>
       <span class="custom-name-status" style="font-size:11px;color:var(--text-muted);margin-top:3px;display:block"></span>
     </div>
-    ${kvRow('Status',   c.online ? '<span style="color:var(--green)">● Online</span>' : '<span style="color:var(--gray)">● Lease only</span>', false, true)}
+    ${kvRow('Status',   c.online ? '<span style="color:var(--green)">● Online</span>' : c.sophos?.lease_type === 'arp' ? '<span style="color:var(--gray)">● Not seen recently</span>' : '<span style="color:var(--gray)">● Lease only</span>', false, true)}
     ${kvRow('Source',   sourceLabel(c.source, c), false)}
     ${kvRow('Vendor',   c.vendor || '—', false)}
     ${kvRow('VLAN',     c.vlan ?? '—', false)}

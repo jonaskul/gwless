@@ -101,8 +101,8 @@ def merge_clients(
         sophos_servers: DHCP server configs with VLAN info for IP-based VLAN lookup.
         sophos_arp: The firewall's ARP table ({ip, mac, vlan, hostname}). A MAC
             there with no lease or reservation becomes a record of its own
-            (lease type "arp": an address set on the host); every MAC there
-            counts as online.
+            (lease type "arp": an address set on the host). A MAC there counts
+            as online when its entry is fresh (the host answered recently).
 
     Returns:
         List of merged client dicts.
@@ -151,6 +151,8 @@ def merge_clients(
         ip = normalize_ip(entry.get("ip", ""))
         if not mac or not ip:
             continue
+        if mac in arp_by_mac:
+            continue  # several addresses on one MAC: the first one is used
         arp_by_mac[mac] = {**entry, "mac": mac, "ip": ip}
         if mac in sophos_by_mac:
             continue
@@ -234,8 +236,10 @@ def _build_record(
         vlan = sophos.get("vlan")
 
     is_wired = (unifi or {}).get("is_wired", None)
-    # Present in UniFi, or in the firewall's ARP table = currently online
-    online = unifi is not None or arp is not None
+    # Present in UniFi, or answered the firewall recently (ARP state
+    # REACHABLE/DELAY/PROBE) = currently online. A STALE ARP entry can be
+    # hours old, so it does not count.
+    online = unifi is not None or bool(arp and arp.get("fresh"))
 
     record: dict[str, Any] = {
         "mac": mac,
@@ -249,6 +253,7 @@ def _build_record(
         "arp": {
             "ip": arp.get("ip"),
             "interface": arp.get("device"),
+            "fresh": arp.get("fresh"),
         } if arp else None,
         # Sophos fields
         "sophos": {

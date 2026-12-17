@@ -15,6 +15,7 @@ import os
 import secrets
 import signal
 import subprocess
+import threading
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -152,8 +153,10 @@ _ensure_login()
 # ---------------------------------------------------------------------------
 
 # The firewall's ARP table is read over SSH this often (one SSH login each
-# time), whether leases come from syslog or SSH.
+# time), whether leases come from syslog or SSH, in a thread of its own.
 ARP_POLL_SECONDS = 120
+# After this many failed reads in a row the last table is no longer served.
+ARP_MAX_FAILURES = 3
 
 _cache_leases    = TTLCache(ttl=CONFIG["sophos"].get("poll_interval_leases", 60))
 _cache_sophos_cfg = TTLCache(ttl=CONFIG["sophos"].get("poll_interval_config", 300))
@@ -162,7 +165,8 @@ _cache_arp       = TTLCache(ttl=ARP_POLL_SECONDS)
 
 _sophos_error: Optional[str] = None
 _arp_error:    Optional[str] = None
-_arp_next_try: float = 0.0  # after an SSH error, when to try the ARP table again
+_arp_failures: int = 0      # failed ARP reads in a row
+_arp_wakeup = threading.Event()  # set to read the ARP table now (settings saved, refresh)
 _unifi_error:  Optional[str] = None
 
 _syslog_receiver: Optional[SyslogReceiver] = None
@@ -250,30 +254,58 @@ def _save_ssh_host_key(fingerprint: str) -> None:
     logger.info("TOFU: SSH host key saved to config")
 
 
+def poll_arp_once() -> None:
+    """
+    Read the firewall's ARP table over SSH into _cache_arp. Runs in the ARP
+    thread, never in a request: an SSH login takes seconds, and much longer
+    when SSH is refused or the account has no advanced shell.
+    """
+    global _arp_error, _arp_failures
+    if not CONFIG["sophos"].get("ssh_enabled", False):
+        _cache_arp.invalidate()
+        _arp_error = None
+        _arp_failures = 0
+        return
+    try:
+        from . import sophos
+        entries = sophos.fetch_arp_ssh({**CONFIG["sophos"], "_save_host_key_cb": _save_ssh_host_key})
+    except Exception as e:
+        _arp_error = str(e)
+        _arp_failures += 1
+        logger.error("Sophos SSH (ARP table) error: %s", e)
+        # Old entries are served a few polls at most, not for ever.
+        if _arp_failures >= ARP_MAX_FAILURES:
+            _cache_arp.invalidate()
+        return
+    _cache_arp.set(entries)
+    _arp_error = None
+    _arp_failures = 0
+
+
+def _arp_loop() -> None:
+    while True:
+        try:
+            poll_arp_once()
+        except Exception:  # never let the thread die
+            logger.exception("ARP poll failed")
+        _arp_wakeup.wait(ARP_POLL_SECONDS)
+        _arp_wakeup.clear()
+
+
+def _start_arp_thread() -> None:
+    threading.Thread(target=_arp_loop, name="arp-poll", daemon=True).start()
+
+
 def _get_sophos_arp() -> list[dict]:
     """
-    The firewall's ARP table, with reverse DNS names: how hosts with an
-    address set on themselves are found. Needs SSH (off: nothing).
+    The firewall's ARP table as last read by the ARP thread, with reverse DNS
+    names: how hosts with an address set on themselves are found. Needs SSH
+    (off: nothing).
     """
-    global _arp_error, _arp_next_try
     if not CONFIG["sophos"].get("ssh_enabled", False):
-        _arp_error = None
         return []
     entry = _cache_arp.get()
-    if (entry and not entry.stale) or time.time() < _arp_next_try:
-        entries = entry.data if entry else []
-    else:
-        try:
-            from .sophos import fetch_arp_ssh
-            entries = fetch_arp_ssh({**CONFIG["sophos"], "_save_host_key_cb": _save_ssh_host_key})
-            _cache_arp.set(entries)
-            _arp_error = None
-        except Exception as e:
-            _arp_error = str(e)
-            logger.error("Sophos SSH (ARP table) error: %s", e)
-            entries = entry.data if entry else []
-            # Try again after the poll interval, not on every page refresh.
-            _arp_next_try = time.time() + ARP_POLL_SECONDS
+    entries = entry.data if entry else []
     names = rdns.names([e["ip"] for e in entries])
     return [{**e, "hostname": names.get(e["ip"], "")} for e in entries]
 
@@ -530,6 +562,7 @@ async def on_startup():
         "Gwless %s starting — config: sophos.host=%r unifi.host=%r",
         _read_version(), sophos_host, unifi_host,
     )
+    _start_arp_thread()
     if CONFIG.get("app", {}).get("oui_update_on_start", True):
         ensure_oui_db()
 
@@ -655,12 +688,10 @@ async def get_scopes():
 
 @app.get("/api/refresh", dependencies=[Depends(_require_secret)])
 async def force_refresh():
-    global _arp_next_try
     _cache_leases.invalidate()
     _cache_sophos_cfg.invalidate()
     _cache_unifi.invalidate()
-    _cache_arp.invalidate()
-    _arp_next_try = 0.0
+    _arp_wakeup.set()
     return {"status": "caches_invalidated"}
 
 
@@ -863,6 +894,7 @@ async def save_config(payload: ConfigPayload, response: Response):
     _unifi_error  = None
     _rebuild_caches()
     _start_syslog_if_enabled()
+    _arp_wakeup.set()  # read the ARP table again with the new settings
     if new_password:
         # The new password signed every session out; keep this one signed in.
         _set_session_cookie(response)

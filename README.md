@@ -22,7 +22,7 @@ The LXC container needs outbound internet access on first start to download Pyth
 - Unified client table — merges Sophos DHCP leases with UniFi data via MAC (IP fallback)
 - Source tagging: `both`, `sophos_only`, `unifi_only`
 - Hosts with a fixed IP set on the host itself (no lease, no reservation) from the firewall's ARP table, named by reverse DNS — shown as lease type *Fixed IP*
-- Live status — green = active in UniFi or in the firewall's ARP table, grey = lease-only
+- Live status — green = active in UniFi, or answered the firewall recently (ARP state REACHABLE/DELAY/PROBE), grey = lease-only
 - Detail panel at mouse cursor — full Sophos + UniFi data, one-click copy, and history
 - Custom display names — rename any device; shown in accent colour throughout the UI
 - Sortable columns, full-text search (hostname / IP / MAC / vendor)
@@ -34,7 +34,7 @@ The LXC container needs outbound internet access on first start to download Pyth
 **Data sources**
 - Sophos XML API — DHCP server config, static reservations, VLAN IDs
 - Sophos SSH — `/tmp/dhcpd.leases` (optional, requires full-admin)
-- Sophos SSH — the ARP table (`/proc/net/arp`), every 2 minutes whenever SSH is on, also when leases come from syslog. A host with its address set on itself never asks for a lease, but the firewall learns its MAC as soon as it sends anything through it, so it is found as long as the Sophos is its gateway. Only private (RFC 1918) addresses are kept. Its name is the PTR record of its address (looked up from the gwless container's DNS servers): add one in DNS, or give the host a display name in the dashboard.
+- Sophos SSH — the ARP table (`/proc/net/arp`), every 2 minutes whenever SSH is on, also when leases come from syslog. A host with its address set on itself never asks for a lease, but the firewall learns its MAC as soon as it sends anything through it, so it is found as long as the Sophos is its gateway. Only private (RFC 1918) addresses are kept, so if the XGS's WAN port has a private address, the router on that side is listed too. The table is read in a thread of its own, never while a page waits; each read is a full-admin SSH login, so the Sophos logs an admin login every 2 minutes. If the SSH user has no advanced shell, the dashboard says so; after 3 failed reads in a row the last table is no longer shown. Its name is the PTR record of its address (looked up from the gwless container's DNS servers): add one in DNS, or give the host a display name in the dashboard.
 - Sophos UDP syslog — real-time DHCP events, no SSH required, SQLite-persisted
 - UniFi Proxy API — live client list, WLAN/port, signal, uptime
 
