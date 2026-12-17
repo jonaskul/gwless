@@ -45,6 +45,9 @@ def client(tmp_path, monkeypatch):
     main._cache_sophos_cfg.set({"servers": SERVERS, "static_entries": []})
     main._cache_unifi.set({"clients": [{"mac": "aa:aa:aa:aa:aa:01", "ip": "10.2.91.150"}],
                            "ap_map": {}})
+    main._cache_arp.invalidate()
+    main._arp_error = None
+    main._arp_next_try = 0.0
     c = TestClient(main.app, headers=CSRF)
     assert c.post("/api/auth/login", json={"username": "admin", "password": PASSWORD}).status_code == 200
     yield c
@@ -235,3 +238,36 @@ def test_restoring_an_older_schema_is_migrated(client, tmp_path):
     assert client.patch("/api/device/aa:aa:aa:aa:aa:01/name", json={"name": "Kept"}).status_code == 200
     [c] = client.get("/api/clients").json()["clients"]
     assert c["custom_name"] == "Kept"
+
+
+def test_fixed_ip_host_from_the_arp_table(client, monkeypatch):
+    main.CONFIG["sophos"]["ssh_enabled"] = True
+    main._cache_arp.set([{"ip": "10.2.91.20", "mac": "00:15:5d:00:00:01",
+                          "device": "Port2.91", "vlan": 91}])
+    monkeypatch.setattr(main.rdns, "names", lambda ips: {"10.2.91.20": "veeamrepo01"})
+    clients = client.get("/api/clients?q=veeamrepo").json()["clients"]
+    assert [(c["ip"], c["sophos"]["lease_type"], c["online"]) for c in clients] == \
+        [("10.2.91.20", "arp", True)]
+
+
+def test_arp_failure_is_reported_and_not_retried_at_once(client, monkeypatch):
+    import backend.sophos as sophos
+    calls = []
+
+    def fail(cfg):
+        calls.append(cfg)
+        raise OSError("connection refused")
+
+    main.CONFIG["sophos"]["ssh_enabled"] = True
+    monkeypatch.setattr(sophos, "fetch_arp_ssh", fail)
+    body = client.get("/api/clients").json()
+    assert body["arp_error"] == "connection refused"
+    assert [c["mac"] for c in body["clients"]] == ["aa:aa:aa:aa:aa:01"]
+    client.get("/api/clients")
+    assert len(calls) == 1
+
+
+def test_no_arp_without_ssh(client, monkeypatch):
+    import backend.sophos as sophos
+    monkeypatch.setattr(sophos, "fetch_arp_ssh", lambda cfg: pytest.fail("SSH used"))
+    assert client.get("/api/clients").json()["arp_error"] is None

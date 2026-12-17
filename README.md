@@ -21,7 +21,8 @@ The LXC container needs outbound internet access on first start to download Pyth
 **Dashboard**
 - Unified client table — merges Sophos DHCP leases with UniFi data via MAC (IP fallback)
 - Source tagging: `both`, `sophos_only`, `unifi_only`
-- Live status — green = active in UniFi, grey = lease-only
+- Hosts with a fixed IP set on the host itself (no lease, no reservation) from the firewall's ARP table, named by reverse DNS — shown as lease type *Fixed IP*
+- Live status — green = active in UniFi or in the firewall's ARP table, grey = lease-only
 - Detail panel at mouse cursor — full Sophos + UniFi data, one-click copy, and history
 - Custom display names — rename any device; shown in accent colour throughout the UI
 - Sortable columns, full-text search (hostname / IP / MAC / vendor)
@@ -33,6 +34,7 @@ The LXC container needs outbound internet access on first start to download Pyth
 **Data sources**
 - Sophos XML API — DHCP server config, static reservations, VLAN IDs
 - Sophos SSH — `/tmp/dhcpd.leases` (optional, requires full-admin)
+- Sophos SSH — the ARP table (`/proc/net/arp`), every 2 minutes whenever SSH is on, also when leases come from syslog. A host with its address set on itself never asks for a lease, but the firewall learns its MAC as soon as it sends anything through it, so it is found as long as the Sophos is its gateway. Only private (RFC 1918) addresses are kept. Its name is the PTR record of its address (looked up from the gwless container's DNS servers): add one in DNS, or give the host a display name in the dashboard.
 - Sophos UDP syslog — real-time DHCP events, no SSH required, SQLite-persisted
 - UniFi Proxy API — live client list, WLAN/port, signal, uptime
 
@@ -188,7 +190,7 @@ All settings can be managed from the **⚙ Settings** panel. Direct file referen
 | `password` | — | Sophos password (API and SSH) |
 | `api_password` | — | Optional separate WebAdmin API password — falls back to `password` |
 | `api_port` | `4444` | WebAdmin API port |
-| `ssh_enabled` | `false` | Enable SSH access (requires full admin) |
+| `ssh_enabled` | `false` | Enable SSH access (requires full admin); also reads the ARP table for hosts with a fixed IP |
 | `ssh_port` | `22` | SSH port |
 | `ssh_host_key` | — | SSH host key fingerprint (auto-populated on first connect) |
 | `poll_interval_leases` | `60` | Seconds between SSH lease refresh |

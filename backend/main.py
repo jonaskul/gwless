@@ -30,6 +30,7 @@ from pydantic import BaseModel, field_validator
 from . import auth
 from .cache import TTLCache
 from . import history
+from . import rdns
 from .history import init_db, record_seen, get_device, get_recent_events, set_custom_name, get_all_custom_names
 from .merger import merge_clients, normalize_mac
 from .oui import lookup as oui_lookup, ensure_oui_db, download_oui_db
@@ -133,11 +134,18 @@ _ensure_login()
 # Caches
 # ---------------------------------------------------------------------------
 
+# The firewall's ARP table is read over SSH this often (one SSH login each
+# time), whether leases come from syslog or SSH.
+ARP_POLL_SECONDS = 120
+
 _cache_leases    = TTLCache(ttl=CONFIG["sophos"].get("poll_interval_leases", 60))
 _cache_sophos_cfg = TTLCache(ttl=CONFIG["sophos"].get("poll_interval_config", 300))
 _cache_unifi     = TTLCache(ttl=CONFIG["unifi"].get("poll_interval", 30))
+_cache_arp       = TTLCache(ttl=ARP_POLL_SECONDS)
 
 _sophos_error: Optional[str] = None
+_arp_error:    Optional[str] = None
+_arp_next_try: float = 0.0  # after an SSH error, when to try the ARP table again
 _unifi_error:  Optional[str] = None
 
 _syslog_receiver: Optional[SyslogReceiver] = None
@@ -149,10 +157,11 @@ _unifi_client: Optional[Any] = None
 
 def _rebuild_caches() -> None:
     """Recreate caches with updated TTLs after config change."""
-    global _cache_leases, _cache_sophos_cfg, _cache_unifi, _unifi_client
+    global _cache_leases, _cache_sophos_cfg, _cache_unifi, _cache_arp, _unifi_client
     _cache_leases    = TTLCache(ttl=CONFIG["sophos"].get("poll_interval_leases", 60))
     _cache_sophos_cfg = TTLCache(ttl=CONFIG["sophos"].get("poll_interval_config", 300))
     _cache_unifi     = TTLCache(ttl=CONFIG["unifi"].get("poll_interval", 30))
+    _cache_arp       = TTLCache(ttl=ARP_POLL_SECONDS)
     _unifi_client    = None  # force re-auth on next fetch
 
 
@@ -204,12 +213,7 @@ def _get_sophos_leases() -> list[dict]:
     try:
         from .sophos import fetch_dhcp_leases_ssh
 
-        def _save_host_key(fingerprint: str) -> None:
-            CONFIG["sophos"]["ssh_host_key"] = fingerprint
-            _save_config(CONFIG)
-            logger.info("TOFU: SSH host key saved to config")
-
-        sophos_cfg = {**CONFIG["sophos"], "_save_host_key_cb": _save_host_key}
+        sophos_cfg = {**CONFIG["sophos"], "_save_host_key_cb": _save_ssh_host_key}
         leases = fetch_dhcp_leases_ssh(sophos_cfg)
         _cache_leases.set(leases)
         _sophos_error = None
@@ -221,6 +225,40 @@ def _get_sophos_leases() -> list[dict]:
             entry.stale = True
             return entry.data
         return []
+
+
+def _save_ssh_host_key(fingerprint: str) -> None:
+    CONFIG["sophos"]["ssh_host_key"] = fingerprint
+    _save_config(CONFIG)
+    logger.info("TOFU: SSH host key saved to config")
+
+
+def _get_sophos_arp() -> list[dict]:
+    """
+    The firewall's ARP table, with reverse DNS names: how hosts with an
+    address set on themselves are found. Needs SSH (off: nothing).
+    """
+    global _arp_error, _arp_next_try
+    if not CONFIG["sophos"].get("ssh_enabled", False):
+        _arp_error = None
+        return []
+    entry = _cache_arp.get()
+    if (entry and not entry.stale) or time.time() < _arp_next_try:
+        entries = entry.data if entry else []
+    else:
+        try:
+            from .sophos import fetch_arp_ssh
+            entries = fetch_arp_ssh({**CONFIG["sophos"], "_save_host_key_cb": _save_ssh_host_key})
+            _cache_arp.set(entries)
+            _arp_error = None
+        except Exception as e:
+            _arp_error = str(e)
+            logger.error("Sophos SSH (ARP table) error: %s", e)
+            entries = entry.data if entry else []
+            # Try again after the poll interval, not on every page refresh.
+            _arp_next_try = time.time() + ARP_POLL_SECONDS
+    names = rdns.names([e["ip"] for e in entries])
+    return [{**e, "hostname": names.get(e["ip"], "")} for e in entries]
 
 
 def _get_sophos_config() -> dict:
@@ -291,6 +329,7 @@ def _get_merged_clients() -> list[dict]:
         unifi_clients=unifi_data.get("clients", []),
         unifi_aps=unifi_data.get("ap_map", {}),
         sophos_servers=sophos_cfg.get("servers", []),
+        sophos_arp=_get_sophos_arp(),
     )
 
     custom_names = get_all_custom_names()
@@ -307,6 +346,7 @@ def _get_merged_clients() -> list[dict]:
     cache_ts = max(
         _cache_leases.last_updated or 0,
         _cache_unifi.last_updated or 0,
+        _cache_arp.last_updated or 0,
     )
     if cache_ts > _history_last_ts:
         try:
@@ -517,6 +557,7 @@ async def get_stats():
         "unifi_last_updated":  _cache_unifi.last_updated,
         "sophos_error": _sophos_error,
         "unifi_error":  _unifi_error,
+        "arp_error":    _arp_error,
     }
 
 
@@ -560,6 +601,7 @@ async def get_clients(
         "unifi_stale":  _cache_unifi.is_stale,
         "sophos_age_seconds": round(_cache_leases.age_seconds, 1) if _cache_leases.age_seconds is not None else None,
         "unifi_age_seconds":  round(_cache_unifi.age_seconds,  1) if _cache_unifi.age_seconds  is not None else None,
+        "arp_error": _arp_error,
     }
 
 
@@ -596,9 +638,12 @@ async def get_scopes():
 
 @app.get("/api/refresh", dependencies=[Depends(_require_secret)])
 async def force_refresh():
+    global _arp_next_try
     _cache_leases.invalidate()
     _cache_sophos_cfg.invalidate()
     _cache_unifi.invalidate()
+    _cache_arp.invalidate()
+    _arp_next_try = 0.0
     return {"status": "caches_invalidated"}
 
 

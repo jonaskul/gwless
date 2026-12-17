@@ -1,3 +1,9 @@
+## v0.6.0 — 2026-12-17
+
+- feat: hosts with a fixed IP set on the host itself (no DHCP lease or reservation) are found in the firewall's ARP table, read over SSH every 2 minutes when SSH is on (also when leases come from syslog). They show as lease type *Fixed IP*, named by reverse DNS (PTR); a display name works as for any device.
+- feat: a lease whose MAC is in the ARP table counts as online, so wired hosts UniFi does not see no longer show as "lease only".
+- feat: an amber alert when the ARP table cannot be read.
+
 ## v0.4.0 — 2026-12-12
 
 - security: the dashboard always requires a login; the installer creates `admin` with a random password (upgrades: a login that was on keeps working, otherwise a new password is written to `/opt/gwless/initial-admin-password`)

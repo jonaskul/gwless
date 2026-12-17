@@ -1,5 +1,7 @@
 """
 Join logic for merging Sophos DHCP leases with UniFi client data.
+Hosts with an address set on themselves (no lease, no reservation) come
+from the firewall's ARP table.
 Primary key: MAC address (normalized lowercase, colon-separated).
 Fallback: IP address match when MAC is missing from one source.
 """
@@ -86,6 +88,7 @@ def merge_clients(
     unifi_clients: list[dict],
     unifi_aps: dict[str, str],
     sophos_servers: "list[dict] | None" = None,
+    sophos_arp: "list[dict] | None" = None,
 ) -> list[dict]:
     """
     Merge Sophos and UniFi data into unified client records.
@@ -96,6 +99,10 @@ def merge_clients(
         unifi_clients: Active clients from UniFi stat/sta endpoint.
         unifi_aps: Dict mapping AP MAC -> AP name.
         sophos_servers: DHCP server configs with VLAN info for IP-based VLAN lookup.
+        sophos_arp: The firewall's ARP table ({ip, mac, vlan, hostname}). A MAC
+            there with no lease or reservation becomes a record of its own
+            (lease type "arp": an address set on the host); every MAC there
+            counts as online.
 
     Returns:
         List of merged client dicts.
@@ -136,6 +143,28 @@ def merge_clients(
         if ip:
             sophos_by_ip[ip] = record
 
+    # ARP: hosts the firewall talks to. Those without a lease or reservation
+    # have their address set on themselves.
+    arp_by_mac: dict[str, dict] = {}
+    for entry in sophos_arp or []:
+        mac = normalize_mac(entry.get("mac", ""))
+        ip = normalize_ip(entry.get("ip", ""))
+        if not mac or not ip:
+            continue
+        arp_by_mac[mac] = {**entry, "mac": mac, "ip": ip}
+        if mac in sophos_by_mac:
+            continue
+        range_start, range_end = _range_for_ip(ip, servers)
+        record = {
+            "mac": mac, "ip": ip, "hostname": entry.get("hostname") or "",
+            "sophos_type": "arp",
+            "vlan": _vlan_for_ip(ip, servers) or entry.get("vlan"),
+            "scope_name": _scope_for_ip(ip, servers),
+            "range_start": range_start, "range_end": range_end,
+        }
+        sophos_by_mac[mac] = record
+        sophos_by_ip.setdefault(ip, record)
+
     # Index UniFi data by MAC (primary) and IP (fallback)
     unifi_by_mac: dict[str, dict] = {}
     unifi_by_ip: dict[str, dict] = {}
@@ -160,7 +189,7 @@ def merge_clients(
         if unifi is None:
             unifi = _ip_fallback(unifi_by_ip, sophos.get("ip", ""))
 
-        record = _build_record(mac, sophos, unifi)
+        record = _build_record(mac, sophos, unifi, arp_by_mac.get(mac))
         merged[mac] = record
 
     # Process UniFi-only records (not yet merged)
@@ -168,7 +197,7 @@ def merge_clients(
         if mac in merged:
             continue
         sophos = _ip_fallback(sophos_by_ip, unifi.get("ip", ""))
-        record = _build_record(mac, sophos, unifi)
+        record = _build_record(mac, sophos, unifi, arp_by_mac.get(mac))
         merged[mac] = record
 
     return list(merged.values())
@@ -178,6 +207,7 @@ def _build_record(
     mac: str,
     sophos: Optional[dict],
     unifi: Optional[dict],
+    arp: Optional[dict] = None,
 ) -> dict:
     """Build a unified client record from Sophos and/or UniFi data."""
     if sophos and unifi:
@@ -204,7 +234,8 @@ def _build_record(
         vlan = sophos.get("vlan")
 
     is_wired = (unifi or {}).get("is_wired", None)
-    online = unifi is not None  # Present in UniFi = currently online
+    # Present in UniFi, or in the firewall's ARP table = currently online
+    online = unifi is not None or arp is not None
 
     record: dict[str, Any] = {
         "mac": mac,
@@ -214,6 +245,11 @@ def _build_record(
         "online": online,
         "vlan": vlan,
         "is_wired": is_wired,
+        # The firewall's ARP entry for this MAC, when it has one
+        "arp": {
+            "ip": arp.get("ip"),
+            "interface": arp.get("device"),
+        } if arp else None,
         # Sophos fields
         "sophos": {
             "ip": (sophos or {}).get("ip"),

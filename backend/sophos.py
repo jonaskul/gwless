@@ -1,8 +1,9 @@
 """
 Sophos XGS (SFOS 22) integration.
 
-Two data sources:
+Data sources:
   A) SSH -> invoke_shell navigation to advanced shell -> read /tmp/dhcpd.leases
+     and /proc/net/arp (hosts with an address set on the host itself)
   B) XML API -> DHCPServer configuration and static reservations
 """
 from __future__ import annotations
@@ -76,10 +77,11 @@ def _ssh_recv_until(channel, markers: list[str], timeout: float = 10.0) -> str:
     return buf
 
 
-def fetch_dhcp_leases_ssh(config: dict) -> list[dict]:
+def _ssh_advanced_shell(config: dict, command: str, timeout: float = 10.0) -> str:
     """
-    Connect to Sophos via SSH, navigate menu to advanced shell,
-    cat /tmp/dhcpd.leases and parse active leases.
+    Connect to Sophos via SSH, navigate the console menu to the advanced
+    shell, run one command and return what it printed (with the echoed
+    command and the prompt around it; the parsers ignore those).
     """
     if not PARAMIKO_AVAILABLE:
         raise RuntimeError("paramiko is not installed")
@@ -128,16 +130,85 @@ def fetch_dhcp_leases_ssh(config: dict) -> list[dict]:
         out = _ssh_recv_until(channel, ["$", "#"], timeout=8)
         logger.debug("After sending '3': %s", out[-200:])
 
-        # Read leases file
-        channel.send("cat /tmp/dhcpd.leases\n")
+        channel.send(command + "\n")
         time.sleep(0.5)
-        lease_output = _ssh_recv_until(channel, ["$", "#"], timeout=10)
-        logger.debug("Lease output length: %d chars", len(lease_output))
+        output = _ssh_recv_until(channel, ["$", "#"], timeout=timeout)
+        logger.debug("%r output length: %d chars", command, len(output))
 
         channel.close()
-        return parse_isc_leases(lease_output)
+        return output
     finally:
         client.close()
+
+
+def fetch_dhcp_leases_ssh(config: dict) -> list[dict]:
+    """Read /tmp/dhcpd.leases over SSH and parse the active leases."""
+    return parse_isc_leases(_ssh_advanced_shell(config, "cat /tmp/dhcpd.leases"))
+
+
+def fetch_arp_ssh(config: dict) -> list[dict]:
+    """
+    Read the firewall's ARP table (/proc/net/arp) over SSH.
+
+    This is how hosts with an address set on the host itself are found: they
+    never ask for a lease, but the firewall learns their MAC as soon as they
+    send anything through it (it is their gateway).
+    """
+    return parse_proc_net_arp(_ssh_advanced_shell(config, "cat /proc/net/arp"))
+
+
+# IP address  HW type  Flags  HW address  Mask  Device
+_ARP_LINE_RE = re.compile(
+    r"^\s*(\d{1,3}(?:\.\d{1,3}){3})\s+0x[0-9a-fA-F]+\s+(0x[0-9a-fA-F]+)\s+"
+    r"([0-9a-fA-F]{2}(?::[0-9a-fA-F]{2}){5})\s+\S+\s+(\S+)\s*$"
+)
+_ATF_COM = 0x2  # entry is complete (the MAC is known)
+
+
+def parse_proc_net_arp(raw: str) -> list[dict]:
+    """
+    Parse /proc/net/arp into [{ip, mac, device, vlan}], keeping only
+    complete entries for private (RFC 1918) addresses: the internal networks,
+    not the internet provider's side of the WAN port.
+    """
+    entries = []
+    seen: set[str] = set()
+    for line in raw.splitlines():
+        m = _ARP_LINE_RE.match(line)
+        if not m:
+            continue
+        ip, flags, mac, device = m.groups()
+        if not int(flags, 16) & _ATF_COM:
+            continue
+        mac = mac.lower()
+        if mac in ("00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff"):
+            continue
+        try:
+            addr = ipaddress.IPv4Address(ip)
+        except ValueError:
+            continue
+        if not any(addr in net for net in _RFC1918):
+            continue
+        if ip in seen:
+            continue
+        seen.add(ip)
+        # SFOS names VLAN interfaces <port>.<vlan id>, e.g. Port2.50
+        vm = re.search(r"\.(\d{1,4})$", device)
+        entries.append({
+            "ip": ip,
+            "mac": mac,
+            "device": device,
+            "vlan": int(vm.group(1)) if vm else None,
+        })
+    logger.info("Parsed %d ARP entries from SSH", len(entries))
+    return entries
+
+
+_RFC1918 = (
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+)
 
 
 def parse_isc_leases(raw: str) -> list[dict]:
