@@ -1,0 +1,5 @@
+---
+gwless__release_dir: "{{ gwless_root }}/releases/gwless-{{ gwless_version }}"
+gwless__github_headers: >-
+  {{ {'Authorization': 'Bearer ' ~ gwless_github_token, 'X-GitHub-Api-Version': '2022-11-28'}
+     if gwless_github_token else {'X-GitHub-Api-Version': '2022-11-28'} }}

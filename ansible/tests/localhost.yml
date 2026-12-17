@@ -1,0 +1,15 @@
+---
+# CI test: installs a tarball made by scripts/package.sh on this machine.
+#   ansible-playbook tests/localhost.yml -e tarball=$PWD/../dist/gwless-X.tar.gz -e version=X
+- name: Install gwless here
+  hosts: localhost
+  connection: local
+  become: true
+  vars:
+    ansible_python_interpreter: /usr/bin/python3  # the system's, which has apt
+    gwless_version: "{{ version }}"
+    gwless_tarball: "{{ tarball }}"
+    gwless_port: 8085
+    gwless_unattended_upgrades: false  # not on the CI runner
+  roles:
+    - gwless

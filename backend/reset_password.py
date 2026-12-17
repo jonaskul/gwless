@@ -12,19 +12,21 @@ Proxmox host: pct exec <CTID> -- bash /opt/gwless/reset-password.sh
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from pathlib import Path
 
 import yaml
 
-from . import auth
+from . import auth, paths
 
 
 def _config_file() -> Path:
-    for path in (Path("/opt/gwless/config.yaml"), Path("config.yaml")):
+    where = [paths.data_file("config.yaml")] if paths.DATA_DIR else [paths.data_file("config.yaml"), Path("config.yaml")]
+    for path in where:
         if path.exists():
             return path
-    sys.exit("No config.yaml found (looked in /opt/gwless and the current directory).")
+    sys.exit(f"No config.yaml found (looked in {' and '.join(str(p.parent) for p in where)}).")
 
 
 def _save(path: Path, cfg: dict) -> None:
@@ -43,6 +45,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--if-unset", action="store_true",
                     help="only create a login if there is none yet; otherwise change nothing")
     args = ap.parse_args(argv)
+
+    if os.environ.get("GWLESS_PASSWORD", "").strip() and not args.if_unset:
+        sys.exit("The login password is set by GWLESS_PASSWORD (installed by Ansible): change the "
+                 "GitHub secret GWLESS_PASSWORD and run the proxmox workflow with Apply instead.")
 
     path = _config_file()
     with open(path) as f:

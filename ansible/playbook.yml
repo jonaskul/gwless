@@ -1,0 +1,23 @@
+---
+# Installs or upgrades gwless on the hosts in group gwless.
+#
+#   cd ansible
+#   cp inventory.example.yml inventory.yml     # and fill it in
+#   ansible-playbook playbook.yml --check --diff   # what would change
+#   ansible-playbook playbook.yml                  # do it
+#
+# Run it again any time: what is already right is left alone.
+- name: Gwless
+  hosts: gwless
+  become: true
+  gather_facts: false
+  pre_tasks:
+    # A fresh Debian container may have no Python, which Ansible needs.
+    - name: Install Python for Ansible
+      ansible.builtin.raw: test -x /usr/bin/python3 || (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3)
+      register: gwless__python
+      changed_when: gwless__python.stdout | length > 0
+    - name: Gather facts
+      ansible.builtin.setup:
+  roles:
+    - gwless

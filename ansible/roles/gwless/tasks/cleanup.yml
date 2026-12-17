@@ -1,0 +1,18 @@
+---
+- name: List the releases on the server
+  ansible.builtin.find:
+    paths: "{{ gwless_root }}/releases"
+    file_type: directory
+    patterns: "gwless-*"
+  register: gwless__releases
+
+- name: Remove all but the newest few
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: >-
+    {{ (gwless__releases.files
+        | rejectattr('path', 'equalto', gwless__release_dir)
+        | sort(attribute='mtime', reverse=true))[gwless_keep_releases | int:] }}
+  loop_control:
+    label: "{{ item.path | basename }}"

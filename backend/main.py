@@ -13,6 +13,7 @@ import json
 import logging
 import os
 import secrets
+import signal
 import subprocess
 import time
 import zipfile
@@ -28,6 +29,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, field_validator
 
 from . import auth
+from . import env_config, paths
 from .cache import TTLCache
 from . import history
 from . import rdns
@@ -47,7 +49,9 @@ _history_last_ts: float = 0.0
 
 def _config_path() -> Path:
     """Return the writable config.yaml path."""
-    preferred = Path("/opt/gwless/config.yaml")
+    if paths.DATA_DIR:
+        return paths.data_file("config.yaml")
+    preferred = paths.data_file("config.yaml")
     if preferred.exists():
         return preferred
     local = Path("config.yaml")
@@ -61,10 +65,11 @@ def _config_path() -> Path:
 
 
 def _load_config() -> dict:
-    candidates = [
-        Path("/opt/gwless/config.yaml"),
-        Path("config.yaml"),
-    ]
+    candidates = (
+        [paths.data_file("config.yaml")]
+        if paths.DATA_DIR
+        else [paths.data_file("config.yaml"), Path("config.yaml")]
+    )
     for path in candidates:
         if path.exists():
             with open(path) as f:
@@ -83,7 +88,8 @@ def _save_config(cfg: dict) -> None:
     # on startup if the service crashes during a write.
     tmp = path.with_suffix(".yaml.tmp")
     with open(tmp, "w") as f:
-        yaml.dump(cfg, f, default_flow_style=False, allow_unicode=True)
+        # Settings from the environment (Ansible) are never written here.
+        yaml.dump(env_config.for_disk(cfg), f, default_flow_style=False, allow_unicode=True)
     tmp.chmod(0o600)
     tmp.replace(path)  # atomic on Linux
     logger.info("Config saved to %s", path)
@@ -93,7 +99,7 @@ def _save_config(cfg: dict) -> None:
 # Runtime config — mutable, reloaded after saves
 # ---------------------------------------------------------------------------
 
-CONFIG: dict = _load_config()
+CONFIG: dict = env_config.apply(_load_config())
 
 # Defaults for missing keys
 CONFIG.setdefault("sophos", {
@@ -117,9 +123,20 @@ def _ensure_login() -> None:
     random password, written to initial-admin-password next to config.yaml.
     """
     changed, created = auth.ensure_credentials(CONFIG)
+    # GWLESS_PASSWORD (Ansible) is the password: a different one in
+    # config.yaml is replaced, which also ends every session made with it.
+    env_password = env_config.login_password()
+    if env_password and len(env_password) < auth.MIN_PASSWORD_LENGTH:
+        raise SystemExit(f"{env_config.PASSWORD_ENV} must be at least "
+                         f"{auth.MIN_PASSWORD_LENGTH} characters")
+    if env_password and not auth.verify_password(env_password, CONFIG["app"].get("auth_password_hash", "")):
+        auth.set_password(CONFIG, env_password)
+        changed, created = True, ""
     path = _config_path()
     if not path.exists():
         return  # no config on disk (tests, dev runs): keep it in memory only
+    if env_password:
+        auth.remove_initial_password(path.parent)
     if changed:
         _save_config(CONFIG)
     if created:
@@ -699,6 +716,8 @@ def _masked_config() -> dict:
     cfg["app"]["auth_password"] = ""
     # Never expose internal callback
     cfg.get("sophos", {}).pop("_save_host_key_cb", None)
+    # Set in code (environment, from Ansible): shown, but not changeable here.
+    cfg["locked"] = env_config.locked_names()
     return cfg
 
 
@@ -823,6 +842,8 @@ async def save_config(payload: ConfigPayload, response: Response):
     new_password = new_cfg["app"].pop("auth_password", "")
     if new_password == MASKED_SENTINEL:
         new_password = ""
+    if new_password and env_config.login_password():
+        raise HTTPException(409, "The login password is set in code (GWLESS_PASSWORD): change it there")
     if new_password and len(new_password) < auth.MIN_PASSWORD_LENGTH:
         raise HTTPException(400, f"The login password must be at least {auth.MIN_PASSWORD_LENGTH} characters")
     new_cfg["app"]["auth_username"] = (new_cfg["app"]["auth_username"].strip()
@@ -835,6 +856,7 @@ async def save_config(payload: ConfigPayload, response: Response):
     # Preserve TOFU key — UI sends it back as-is (read-only field)
     new_cfg["sophos"]["ssh_host_key"] = new_cfg["sophos"].get("ssh_host_key") or CONFIG.get("sophos", {}).get("ssh_host_key", "")
 
+    env_config.apply(new_cfg)  # what is set in code stays as it is
     _save_config(new_cfg)
     CONFIG = new_cfg
     _sophos_error = None
@@ -948,11 +970,23 @@ def _read_changelog(max_entries: int = 3) -> str:
 
 @app.get("/api/update/info")
 async def update_info():
-    """Return current version and recent changelog entries."""
+    """Return current version, recent changelog entries and who updates gwless."""
     return {
         "version": _read_version(),
         "changelog": _read_changelog(max_entries=3),
+        # Set when installed and updated from outside (Ansible): the page
+        # then hides its update buttons.
+        "managed": paths.MANAGED or None,
     }
+
+
+def _refuse_when_managed() -> None:
+    """The in-app updates would fight whoever installs gwless (Ansible)."""
+    if paths.MANAGED:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Gwless is installed and updated by {paths.MANAGED}, not from the page.",
+        )
 
 
 @app.get("/api/update/check")
@@ -1120,7 +1154,7 @@ async def backup_download(skip_passwords: bool = False):
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         # The running config is what config.yaml holds (every change is saved).
-        cfg_data = copy.deepcopy(CONFIG)
+        cfg_data = env_config.for_disk(CONFIG)  # never what is set in code
         if skip_passwords:
             for section, key in _SECRET_KEYS + [("app", "auth_password")]:
                 if isinstance(cfg_data.get(section), dict):
@@ -1190,6 +1224,7 @@ async def backup_restore(file: UploadFile = File(...), skip_passwords: bool = Fa
         for legacy in ("auth_enabled", "auth_password"):
             new_cfg["app"].pop(legacy, None)
         auth.ensure_credentials(new_cfg)
+        env_config.apply(new_cfg)  # what is set in code stays as it is
         _save_config(new_cfg)
         CONFIG.clear()
         CONFIG.update(new_cfg)
@@ -1246,7 +1281,12 @@ async def restart_service():
     """Schedule a service restart and return immediately."""
     async def _restart():
         await asyncio.sleep(0.3)
-        subprocess.Popen(["systemctl", "restart", "gwless"])
+        if paths.MANAGED:
+            # Not root there: stop cleanly, and systemd (Restart=always)
+            # starts it again.
+            os.kill(os.getpid(), signal.SIGTERM)
+        else:
+            subprocess.Popen(["systemctl", "restart", "gwless"])
     asyncio.create_task(_restart())
     return {"ok": True}
 
@@ -1255,7 +1295,7 @@ async def restart_service():
 # Update endpoint — downloads latest code from GitHub, restarts service
 # ---------------------------------------------------------------------------
 
-@app.post("/api/update/apply", dependencies=[Depends(_require_secret)])
+@app.post("/api/update/apply", dependencies=[Depends(_require_secret), Depends(_refuse_when_managed)])
 async def update_apply():
     """Run update.sh inside the container and stream output as SSE."""
     script = Path(__file__).parent.parent / "update.sh"
@@ -1314,7 +1354,7 @@ async def update_apply():
     )
 
 
-@app.post("/api/update/os", dependencies=[Depends(_require_secret)])
+@app.post("/api/update/os", dependencies=[Depends(_require_secret), Depends(_refuse_when_managed)])
 async def update_os():
     """Run apt-get update + upgrade inside the container and stream output as SSE."""
 

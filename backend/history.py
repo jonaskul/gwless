@@ -12,9 +12,12 @@ import threading
 import time
 from pathlib import Path
 
+from . import paths
+
 logger = logging.getLogger(__name__)
 
-DB_PATH = Path(__file__).parent.parent / "history.db"
+# Next to the code, unless GWLESS_DATA_DIR says where the data lives.
+DB_PATH = paths.data_file("history.db") if paths.DATA_DIR else Path(__file__).parent.parent / "history.db"
 _lock = threading.Lock()
 _PRUNE_DAYS = 90
 _PRUNE_INTERVAL = 3600  # re-prune at most once per hour during runtime

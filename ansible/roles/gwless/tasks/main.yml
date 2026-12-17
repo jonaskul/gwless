@@ -1,0 +1,43 @@
+---
+- name: Check the version asked for
+  ansible.builtin.assert:
+    that: gwless_version is match('^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$')
+    fail_msg: "gwless_version should look like 0.4.0, not {{ gwless_version }}"
+    quiet: true
+
+# /etc/gwless/env is read by systemd (and reset-password.sh) as plain lines:
+# a value must stay on one line, and quotes and backslashes would be read
+# as quoting there rather than as part of the secret.
+- name: Check the values for /etc/gwless/env
+  ansible.builtin.assert:
+    that:
+      - gwless__env_values | select('search', '[\n\r\'"\\\\]') | list | length == 0
+      # gwless refuses a shorter one at start (and systemd would restart it
+      # in a loop), so it is refused here instead.
+      - gwless_password | length == 0 or gwless_password | length >= 8
+    fail_msg: "A gwless password, account or gwless_env value has a line break, a quote or a backslash, or gwless_password is shorter than 8 characters"
+    quiet: true
+  vars:
+    gwless__env_values: >-
+      {{ [gwless_password | string]
+         + ((gwless_sophos | default({})).values() | map('string') | list)
+         + ((gwless_unifi | default({})).values() | map('string') | list)
+         + (gwless_env.values() | map('string') | list) }}
+  no_log: true
+
+- name: Get the release tarball
+  ansible.builtin.import_tasks: fetch.yml
+  tags: [gwless, fetch]
+
+- name: Install the release
+  ansible.builtin.import_tasks: install.yml
+  tags: [gwless]
+
+- name: Run the service
+  ansible.builtin.import_tasks: service.yml
+  when: gwless_manage_service | bool
+  tags: [gwless, service]
+
+- name: Remove old releases
+  ansible.builtin.import_tasks: cleanup.yml
+  tags: [gwless]

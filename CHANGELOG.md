@@ -4,6 +4,15 @@
 - feat: a lease whose MAC is in the ARP table counts as online, so wired hosts UniFi does not see no longer show as "lease only".
 - feat: an amber alert when the ARP table cannot be read.
 
+## v0.5.0 — 2026-12-13
+
+- feat: Ansible role (`ansible/roles/gwless`) that installs a release tarball as its own `gwless` user, with the data on `/var/lib/gwless`. tryggvang-azure deploys it this way.
+- feat: `GWLESS_DATA_DIR` moves `config.yaml`, `history.db`, `oui.json` and `initial-admin-password` out of the code folder.
+- feat: the login password (`GWLESS_PASSWORD`) and the Sophos and UniFi accounts (`GWLESS_SOPHOS_*`, `GWLESS_UNIFI_*`) can come from the environment. They then win over the page, show there as set in code, and are never written to `config.yaml` or a backup. The role sets them from `gwless_password`, `gwless_sophos` and `gwless_unifi`.
+- feat: `GWLESS_MANAGED` turns the in-app update and OS update off (they answer 409, and the page says who updates gwless). "Restart" then stops the service, and systemd starts it again.
+- feat: `reset-password.sh` also works in an Ansible install, at the same path (`/opt/gwless/reset-password.sh`); the login page names both places the first password can be.
+- ci: the role is linted, and a fresh tarball is installed on the CI runner twice; the second run must change nothing.
+
 ## v0.4.0 — 2026-12-12
 
 - security: the dashboard always requires a login; the installer creates `admin` with a random password (upgrades: a login that was on keeps working, otherwise a new password is written to `/opt/gwless/initial-admin-password`)
