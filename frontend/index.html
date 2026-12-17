@@ -1158,6 +1158,8 @@ tr.data-row.selected { background: rgba(88,166,255,0.07); }
         <div style="background:rgba(210,153,34,0.12);border:1px solid rgba(210,153,34,0.3);border-radius:6px;padding:8px 12px;font-size:12px;color:var(--amber);margin-bottom:10px">
           ⚠ SSH requires a full admin account with access to the advanced shell.
           A read-only API account is sufficient without SSH.
+          With SSH on, the firewall's ARP table is read every 2 minutes (one admin login each
+          time), which also finds hosts with an address set on the host itself (no DHCP lease or reservation).
         </div>
         <div class="settings-row single">
           <div class="settings-field">
@@ -1473,6 +1475,7 @@ async function fetchClients() {
       stale: data.unifi_stale,
       age: data.unifi_age_seconds,
     };
+    state.arpError = data.arp_error || null;
 
     applyFilters();
     updateStats();
@@ -1596,12 +1599,14 @@ function buildRow(c) {
   const sourceIcon = sourceToIcon(c);
   const statusDot  = c.online
     ? '<span class="dot dot-green" title="Online"></span>'
-    : '<span class="dot dot-gray"  title="Lease only — not active in UniFi"></span>';
+    : '<span class="dot dot-gray"  title="Lease only — not seen in UniFi or the firewall\'s ARP table"></span>';
 
   const leaseType = c.sophos?.lease_type || '';
   const leaseEnd = c.sophos?.lease_end || '';
   const leaseDisplay = leaseType === 'static'
     ? { text: 'Static', cls: 'lease-static' }
+    : leaseType === 'arp'
+    ? { text: 'Fixed IP', cls: 'lease-static' }
     : formatLeaseEnd(leaseEnd);
   const leaseClass = leaseDisplay.cls;
 
@@ -1622,7 +1627,7 @@ function buildRow(c) {
     <td style="color:var(--text-muted);font-size:12px">${esc(connection)}</td>
     <td><span class="signal-bar ${signalClass}">${signalVal != null ? signalVal + ' dBm' : '—'}</span></td>
     <td class="${leaseClass}" style="font-size:11px">${esc(leaseDisplay.text)}</td>
-    <td><span class="source-icon" title="${sourceLabel(c.source)}">${sourceIcon}</span></td>
+    <td><span class="source-icon" title="${sourceLabel(c.source, c)}">${sourceIcon}</span></td>
     <td>${statusDot}</td>
   `;
 
@@ -1640,7 +1645,8 @@ function sourceToIcon(c) {
   return '📶';
 }
 
-function sourceLabel(src) {
+function sourceLabel(src, c) {
+  if (src === 'sophos_only' && c?.sophos?.lease_type === 'arp') return 'Sophos ARP only (fixed IP)';
   return { both: 'Matched (both sources)', sophos_only: 'Sophos DHCP only', unifi_only: 'UniFi only' }[src] || esc(src);
 }
 
@@ -1736,6 +1742,9 @@ function updateAlerts() {
   if (state.unifiMeta.stale && state.unifiMeta.age != null) {
     const m = Math.round(state.unifiMeta.age / 60);
     items.push(`<div class="alert alert-amber">⚠ UniFi data is ${m}m old — last refresh failed</div>`);
+  }
+  if (state.arpError) {
+    items.push(`<div class="alert alert-amber">⚠ Could not read the firewall's ARP table over SSH, so hosts with a fixed IP may be missing: ${esc(state.arpError)}</div>`);
   }
   if (state.sophosMeta.stale && state.unifiMeta.stale) {
     items.push(`<div class="alert alert-red">✗ No live data available — showing cached results</div>`);
@@ -1914,8 +1923,8 @@ function buildPanelContent(c) {
       </div>
       <span class="custom-name-status" style="font-size:11px;color:var(--text-muted);margin-top:3px;display:block"></span>
     </div>
-    ${kvRow('Status',   c.online ? '<span style="color:var(--green)">● Online</span>' : '<span style="color:var(--gray)">● Lease only</span>', false, true)}
-    ${kvRow('Source',   sourceLabel(c.source), false)}
+    ${kvRow('Status',   c.online ? '<span style="color:var(--green)">● Online</span>' : c.sophos?.lease_type === 'arp' ? '<span style="color:var(--gray)">● Not seen recently</span>' : '<span style="color:var(--gray)">● Lease only</span>', false, true)}
+    ${kvRow('Source',   sourceLabel(c.source, c), false)}
     ${kvRow('Vendor',   c.vendor || '—', false)}
     ${kvRow('VLAN',     c.vlan ?? '—', false)}
   </div>`;
@@ -1926,11 +1935,12 @@ function buildPanelContent(c) {
     const showMakeStatic   = s.lease_type === 'dynamic' && s.mac && s.ip && s.scope_name;
     const showRemoveStatic = s.lease_type === 'static'  && s.mac && s.scope_name;
     html += `<div class="panel-section">
-      <div class="panel-section-title">Sophos DHCP</div>
+      <div class="panel-section-title">Sophos ${s.lease_type === 'arp' ? 'ARP' : 'DHCP'}</div>
       ${kvRow('IP Address',   s.ip || '—', true)}
       ${kvRow('MAC Address',  s.mac || '—', true)}
       ${kvRow('Hostname',     s.hostname || '—', false)}
-      ${kvRow('Lease Type',   s.lease_type || '—', false)}
+      ${kvRow('Lease Type',   s.lease_type === 'arp' ? 'none — fixed IP on the host (ARP)' : (s.lease_type || '—'), false)}
+      ${c.arp ? kvRow('ARP Interface', c.arp.interface || '—', false) : ''}
       ${kvRow('Scope',        s.scope_name || s.scope || '—', false)}
       ${kvRow('Lease Start',  s.lease_start || '—', false)}
       ${kvRow('Lease End',    s.lease_end || '—', false)}
@@ -2340,6 +2350,7 @@ function initEvents() {
   _msLeaseType.rebuild([
     { value: 'static',  label: 'Static'  },
     { value: 'dynamic', label: 'Dynamic' },
+    { value: 'arp',     label: 'Fixed IP (ARP)' },
     { value: 'none',    label: 'No lease (UniFi only)' },
   ]);
 

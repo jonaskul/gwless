@@ -1,3 +1,9 @@
+## v0.6.0 — 2026-12-17
+
+- feat: hosts with a fixed IP set on the host itself (no DHCP lease or reservation) are found in the firewall's ARP table, read over SSH every 2 minutes when SSH is on (also when leases come from syslog). They show as lease type *Fixed IP*, named by reverse DNS (PTR); a display name works as for any device.
+- feat: a host that answered the firewall recently (ARP state REACHABLE/DELAY/PROBE, from `ip neigh`) counts as online, so wired hosts UniFi does not see no longer show as "lease only". A STALE entry lists a fixed-IP host without making it online.
+- feat: the ARP table is read in a thread of its own, never while a page waits. An SSH user without the advanced shell is an error in the dashboard (amber alert), not an empty table; after 3 failed reads the last table is no longer shown.
+
 ## v0.5.0 — 2026-12-13
 
 - feat: Ansible role (`ansible/roles/gwless`) that installs a release tarball as its own `gwless` user, with the data on `/var/lib/gwless`. tryggvang-azure deploys it this way.

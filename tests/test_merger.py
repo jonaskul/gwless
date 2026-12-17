@@ -382,3 +382,76 @@ class TestRecordShape:
         )
         assert len(out) == 1
         assert out[0]["ip"] == "10.0.0.2"
+
+
+class TestArpTable:
+    """Hosts with an address set on themselves come from the firewall's ARP table."""
+
+    def _merge(self, leases=(), static=(), unifi=(), arp=()):
+        return merge_clients(
+            sophos_leases=list(leases), sophos_static=list(static),
+            unifi_clients=list(unifi), unifi_aps={},
+            sophos_servers=SERVERS, sophos_arp=list(arp),
+        )
+
+    def test_host_with_fixed_ip_becomes_a_record(self):
+        [rec] = self._merge(arp=[{"ip": "10.2.10.9", "mac": "00:15:5D:01:02:03",
+                                  "vlan": 10, "device": "Port2.10",
+                                  "hostname": "veeamrepo01", "fresh": True}])
+        assert rec["mac"] == "00:15:5d:01:02:03"
+        assert rec["ip"] == "10.2.10.9"
+        assert rec["hostname"] == "veeamrepo01"
+        assert rec["source"] == "sophos_only"
+        assert rec["online"] is True
+        assert rec["vlan"] == 10
+        assert rec["sophos"]["lease_type"] == "arp"
+        assert rec["sophos"]["scope_name"] == "LAN"
+        assert rec["arp"] == {"ip": "10.2.10.9", "interface": "Port2.10", "fresh": True}
+
+    def test_vlan_from_the_interface_when_no_dhcp_scope_matches(self):
+        [rec] = self._merge(arp=[{"ip": "10.9.9.9", "mac": "aa:aa:aa:aa:aa:01",
+                                  "vlan": 99, "device": "Port3.99"}])
+        assert rec["vlan"] == 99
+        assert rec["hostname"] == ""
+
+    def test_a_lease_is_not_replaced_by_its_arp_entry(self):
+        [rec] = self._merge(
+            leases=[{"mac": "aa:bb:cc:dd:ee:01", "ip": "10.2.91.150", "hostname": "phone"}],
+            arp=[{"ip": "10.2.91.150", "mac": "aa:bb:cc:dd:ee:01", "hostname": "ptr-name"}],
+        )
+        assert rec["sophos"]["lease_type"] == "dynamic"
+        assert rec["hostname"] == "phone"
+
+    @pytest.mark.parametrize("fresh,online", [(True, True), (False, False), (None, False)])
+    def test_only_a_fresh_arp_entry_makes_a_lease_online(self, fresh, online):
+        lease = {"mac": "aa:bb:cc:dd:ee:01", "ip": "10.2.91.150"}
+        [rec] = self._merge(leases=[lease], arp=[{"ip": "10.2.91.150", "mac": "aa:bb:cc:dd:ee:01",
+                                                  "fresh": fresh}])
+        assert rec["online"] is online
+
+    def test_stale_fixed_ip_host_is_listed_but_offline(self):
+        [rec] = self._merge(arp=[{"ip": "10.2.10.9", "mac": "aa:aa:aa:aa:aa:03", "fresh": False}])
+        assert rec["sophos"]["lease_type"] == "arp" and rec["online"] is False
+
+    def test_several_addresses_on_one_mac_use_the_first(self):
+        [rec] = self._merge(arp=[
+            {"ip": "10.2.10.5", "mac": "aa:aa:aa:aa:aa:04", "device": "Port2.10"},
+            {"ip": "10.250.50.5", "mac": "aa:aa:aa:aa:aa:04", "device": "Port2.50"},
+        ])
+        assert (rec["ip"], rec["arp"]["ip"], rec["arp"]["interface"]) == \
+            ("10.2.10.5", "10.2.10.5", "Port2.10")
+
+    def test_arp_host_seen_by_unifi_is_matched(self):
+        [rec] = self._merge(
+            arp=[{"ip": "10.2.10.9", "mac": "aa:aa:aa:aa:aa:02"}],
+            unifi=[{"mac": "aa:aa:aa:aa:aa:02", "ip": "", "is_wired": True}],
+        )
+        assert rec["source"] == "both"
+        assert rec["ip"] == "10.2.10.9"
+
+    def test_without_arp_nothing_changes(self):
+        out = merge_clients(
+            sophos_leases=[{"mac": "aa:bb:cc:dd:ee:ff", "ip": "10.0.0.1"}],
+            sophos_static=[], unifi_clients=[], unifi_aps={},
+        )
+        assert out[0]["arp"] is None and out[0]["online"] is False
