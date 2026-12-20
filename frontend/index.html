@@ -2414,8 +2414,12 @@ function initEvents() {
   });
 
   // Manual refresh
-  document.getElementById('refresh-btn').addEventListener('click', () => {
+  document.getElementById('refresh-btn').addEventListener('click', async () => {
     if (state.countdownTimer) clearInterval(state.countdownTimer);
+    document.getElementById('loading').classList.add('show');
+    // Read UniFi and Sophos again now (answers once done); a refused or
+    // failed refresh still reloads what the server has.
+    await fetch('/api/refresh', { headers: _getSecretHeaders() }).catch(() => {});
     fetchClients().then(startCountdown);
   });
 

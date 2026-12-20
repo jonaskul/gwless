@@ -414,3 +414,141 @@ def test_no_host_means_no_data(client):
     main.CONFIG["unifi"]["host"] = ""
     main.refresh_unifi()
     assert main._get_unifi_data() == {"clients": [], "ap_map": {}}
+
+
+@pytest.fixture
+def poll_thread(monkeypatch):
+    """The real poll loop in a thread, with fake sources, stopped afterwards."""
+    import threading
+    calls = []
+    gate = threading.Event()
+    gate.set()
+
+    def fake_unifi():
+        gate.wait(5)
+        calls.append(("unifi", main.CONFIG["unifi"].get("site")))
+        main._cache_unifi.set({"clients": [], "ap_map": {}})
+
+    monkeypatch.setattr(main, "refresh_unifi", fake_unifi)
+    monkeypatch.setattr(main, "refresh_sophos_config", lambda: calls.append(("sophos", None)))
+    stop = threading.Event()
+    t = threading.Thread(target=main._poll_loop, args=(stop,), daemon=True)
+    monkeypatch.setattr(main, "_poll_thread", t)
+    with main._poll_cond:
+        main._polled_since_reset = False
+    t.start()
+    yield calls, gate
+    stop.set()
+    main._poll_wakeup.set()
+    t.join(5)
+    assert not t.is_alive()
+
+
+def test_first_load_waits_for_the_first_round(client, poll_thread):
+    calls, _ = poll_thread
+    assert client.get("/api/clients").status_code == 200
+    assert ("unifi", "default") in calls and main._polled_since_reset
+
+
+def test_a_round_started_before_a_save_does_not_count(client, poll_thread):
+    import threading
+    import time
+    calls, gate = poll_thread
+    client.get("/api/clients")  # first round done
+    gate.clear()                # the next round hangs in UniFi...
+    main._poll_wakeup.set()
+    time.sleep(0.2)
+    main.CONFIG["unifi"]["site"] = "new-site"
+    main._rebuild_caches()      # ...while the settings are saved
+    assert not main._polled_since_reset
+    done = []
+    t = threading.Thread(target=lambda: done.append(client.get("/api/clients").status_code))
+    t.start()
+    time.sleep(0.3)
+    assert not done             # the page waits for a round with the new settings
+    gate.set()
+    t.join(5)
+    assert done == [200] and calls[-2:] == [("unifi", "new-site"), ("sophos", None)]
+
+
+def test_refresh_answers_after_a_round(client, poll_thread):
+    calls, _ = poll_thread
+    client.get("/api/clients")
+    n = len(calls)
+    assert client.get("/api/refresh").json() == {"status": "refreshed"}
+    assert len(calls) >= n + 2
+
+
+def test_a_save_mid_round_drops_the_old_unifi_login(client, monkeypatch):
+    """refresh_unifi made with the old settings must not keep its client."""
+    import backend.unifi as unifi
+    made = []
+
+    class Fake:
+        def __init__(self, cfg):
+            made.append(cfg["site"])
+            if len(made) == 1:
+                main.CONFIG["unifi"]["site"] = "new-site"
+                main._rebuild_caches()  # saved while this login runs
+
+        def fetch_clients(self):
+            return [{"mac": "bb:bb:bb:bb:bb:02"}]
+
+        def fetch_ap_map(self):
+            return {}
+
+    monkeypatch.setattr(unifi, "UniFiClient", Fake)
+    monkeypatch.setattr(main, "_unifi_client", None)
+    main.CONFIG["unifi"].update(host="10.0.0.2", site="old-site")
+    main.refresh_unifi()
+    assert main._unifi_client is None and main._get_unifi_data() == {"clients": [], "ap_map": {}}
+    main.refresh_unifi()
+    assert made == ["old-site", "new-site"]
+    assert main._unifi_client is not None and main._get_unifi_data()["clients"]
+
+
+def test_save_then_refresh_needs_one_round(client, poll_thread):
+    """The page saves, then calls /api/refresh: the table must then show
+    at once, not wait for another round."""
+    import threading
+    import time
+    calls, gate = poll_thread
+    client.get("/api/clients")
+    gate.clear()                # the round the save starts hangs in UniFi
+    main._rebuild_caches()
+    time.sleep(0.2)
+    done = []
+    t = threading.Thread(target=lambda: done.append(client.get("/api/refresh").status_code))
+    t.start()
+    time.sleep(0.2)
+    gate.set()
+    t.join(10)
+    assert done == [200]
+    assert main._polled_since_reset  # the next /api/clients does not wait
+
+
+def test_refresh_waits_for_a_round_started_after_it(client, poll_thread, monkeypatch):
+    import threading
+    import time
+    calls, gate = poll_thread
+    client.get("/api/clients")
+    starts = []
+    inner = main.refresh_unifi
+
+    def timed():
+        starts.append(time.monotonic())
+        inner()
+
+    monkeypatch.setattr(main, "refresh_unifi", timed)
+    gate.clear()
+    main._poll_wakeup.set()     # a round starts and hangs in UniFi
+    time.sleep(0.2)
+    called_at = time.monotonic()
+    done = []
+    t = threading.Thread(target=lambda: done.append(client.get("/api/refresh").status_code))
+    t.start()
+    time.sleep(0.2)
+    gate.set()
+    t.join(10)
+    # Not just the round that was already running: one that began after the call.
+    assert done == [200] and any(s > called_at for s in starts)
