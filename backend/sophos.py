@@ -1,17 +1,15 @@
 """
 Sophos XGS (SFOS 22) integration.
 
-Two data sources:
-  A) SSH -> invoke_shell navigation to advanced shell -> read /tmp/dhcpd.leases
-  B) XML API -> DHCPServer configuration and static reservations
+XML API: DHCP server configuration and static reservations (read, and
+create/remove a reservation). Active leases come from syslog
+(syslog_server.py), the ARP table from SNMP (snmp_arp.py).
 """
 from __future__ import annotations
 
 import ipaddress
 import logging
-import re
-import time
-from typing import Any, Optional
+from typing import Any
 from xml.sax.saxutils import escape as xml_escape
 
 import requests
@@ -21,167 +19,6 @@ import xmltodict
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 logger = logging.getLogger(__name__)
-
-try:
-    import paramiko
-    PARAMIKO_AVAILABLE = True
-except ImportError:
-    PARAMIKO_AVAILABLE = False
-    logger.warning("paramiko not installed — SSH lease fetching disabled")
-
-
-# ---------------------------------------------------------------------------
-# SSH host key: Trust On First Use (TOFU) policy
-# ---------------------------------------------------------------------------
-
-if PARAMIKO_AVAILABLE:
-    class _TOFUPolicy(paramiko.MissingHostKeyPolicy):
-        """
-        On first connect: accept the key and invoke save_callback(fingerprint).
-        On subsequent connects: reject if fingerprint doesn't match saved value.
-        """
-        def __init__(self, saved_fingerprint: str, save_callback):
-            self._saved = saved_fingerprint
-            self._save_callback = save_callback
-
-        def missing_host_key(self, client, hostname, key):
-            fingerprint = key.get_fingerprint().hex()
-            if not self._saved:
-                logger.info("TOFU: trusting SSH host key for %s (%s)", hostname, fingerprint)
-                self._save_callback(fingerprint)
-            elif fingerprint != self._saved:
-                raise ValueError(
-                    f"SSH host key mismatch for {hostname}. "
-                    f"Expected {self._saved}, got {fingerprint}. "
-                    f"If the device changed, clear 'ssh_host_key' in config.yaml to re-trust."
-                )
-
-
-# ---------------------------------------------------------------------------
-# SSH — dynamic leases
-# ---------------------------------------------------------------------------
-
-def _ssh_recv_until(channel, markers: list[str], timeout: float = 10.0) -> str:
-    """Read from SSH channel until one of the marker strings appears."""
-    buf = ""
-    deadline = time.time() + timeout
-    while time.time() < deadline:
-        if channel.recv_ready():
-            chunk = channel.recv(65535).decode("utf-8", errors="replace")
-            buf += chunk
-            for marker in markers:
-                if marker in buf:
-                    return buf
-        time.sleep(0.1)
-    return buf
-
-
-def fetch_dhcp_leases_ssh(config: dict) -> list[dict]:
-    """
-    Connect to Sophos via SSH, navigate menu to advanced shell,
-    cat /tmp/dhcpd.leases and parse active leases.
-    """
-    if not PARAMIKO_AVAILABLE:
-        raise RuntimeError("paramiko is not installed")
-
-    host = config.get("host", "")
-    if not host:
-        raise ValueError("Sophos host is not configured. Open Settings to add credentials.")
-    port = config.get("ssh_port", 22)
-    username = config["username"]
-    password = config["password"]
-
-    logger.debug("SSH connecting to Sophos device")
-
-    client = paramiko.SSHClient()
-    saved_key = config.get("ssh_host_key", "")
-    save_cb   = config.get("_save_host_key_cb")  # injected by main.py for TOFU
-    if save_cb is not None:
-        client.set_missing_host_key_policy(_TOFUPolicy(saved_key, save_cb))
-    else:
-        client.set_missing_host_key_policy(paramiko.RejectPolicy())
-    try:
-        client.connect(
-            host,
-            port=port,
-            username=username,
-            password=password,
-            timeout=15,
-            look_for_keys=False,
-            allow_agent=False,
-        )
-        channel = client.invoke_shell(width=220, height=50)
-        time.sleep(0.5)
-
-        # Drain initial banner
-        _ssh_recv_until(channel, ["Select Menu Number:", "$", "#"], timeout=5)
-
-        # Navigate: 5 = Device Management
-        channel.send("5\n")
-        time.sleep(0.5)
-        out = _ssh_recv_until(channel, ["Select Menu Number:"], timeout=8)
-        logger.debug("After sending '5': %s", out[-200:])
-
-        # Navigate: 3 = Advanced Shell
-        channel.send("3\n")
-        time.sleep(0.5)
-        out = _ssh_recv_until(channel, ["$", "#"], timeout=8)
-        logger.debug("After sending '3': %s", out[-200:])
-
-        # Read leases file
-        channel.send("cat /tmp/dhcpd.leases\n")
-        time.sleep(0.5)
-        lease_output = _ssh_recv_until(channel, ["$", "#"], timeout=10)
-        logger.debug("Lease output length: %d chars", len(lease_output))
-
-        channel.close()
-        return parse_isc_leases(lease_output)
-    finally:
-        client.close()
-
-
-def parse_isc_leases(raw: str) -> list[dict]:
-    """Parse ISC DHCP lease format, returning only active leases."""
-    leases = []
-    # Split on lease blocks
-    blocks = re.findall(
-        r"lease\s+([\d.]+)\s*\{([^}]+)\}",
-        raw,
-        re.DOTALL,
-    )
-    for ip, body in blocks:
-        fields: dict[str, Any] = {"ip": ip}
-
-        # binding state
-        m = re.search(r"binding state\s+(\w+);", body)
-        if not m or m.group(1) != "active":
-            continue
-        fields["binding_state"] = "active"
-
-        # hardware ethernet
-        m = re.search(r"hardware ethernet\s+([\da-fA-F:]+);", body)
-        if m:
-            fields["mac"] = m.group(1).lower()
-
-        # client-hostname
-        m = re.search(r'client-hostname\s+"([^"]+)";', body)
-        if m:
-            fields["hostname"] = m.group(1)
-
-        # starts
-        m = re.search(r"starts\s+\d+\s+([\d/]+ [\d:]+);", body)
-        if m:
-            fields["starts"] = m.group(1)
-
-        # ends
-        m = re.search(r"ends\s+\d+\s+([\d/]+ [\d:]+);", body)
-        if m:
-            fields["ends"] = m.group(1)
-
-        leases.append(fields)
-
-    logger.info("Parsed %d active leases from SSH", len(leases))
-    return leases
 
 
 # ---------------------------------------------------------------------------
@@ -709,78 +546,6 @@ def remove_static_reservation(config: dict, server_name: str, mac: str) -> dict:
     resp.raise_for_status()
     doc = xmltodict.parse(resp.text)
     return _parse_sophos_status(doc)
-
-
-def diagnose_ssh(config: dict, log_fn=None) -> None:
-    """
-    Diagnostic version of fetch_dhcp_leases_ssh that reports progress via log_fn(msg, level).
-    Used by the live-log streaming endpoint.
-    """
-    def log(msg, level="info", **kw):
-        logger.info(msg)
-        if log_fn:
-            log_fn(msg, level, **kw)
-
-    if not PARAMIKO_AVAILABLE:
-        log("paramiko is not installed — cannot run SSH test", "err", final=True, ok=False)
-        return
-
-    host = config.get("host", "").strip()
-    if not host:
-        log("Sophos host is not configured. Open Settings to add credentials.", "err", final=True, ok=False)
-        return
-
-    port = config.get("ssh_port", 22)
-    username = config.get("username", "")
-    password = config.get("password", "")
-
-    log(f"Connecting to {host}:{port}…")
-    client = paramiko.SSHClient()
-    saved_key = config.get("ssh_host_key", "")
-    save_cb   = config.get("_save_host_key_cb")
-    if save_cb is not None:
-        client.set_missing_host_key_policy(_TOFUPolicy(saved_key, save_cb))
-    else:
-        client.set_missing_host_key_policy(paramiko.RejectPolicy())
-
-    try:
-        client.connect(
-            host,
-            port=port,
-            username=username,
-            password=password,
-            timeout=15,
-            look_for_keys=False,
-            allow_agent=False,
-        )
-        log("SSH handshake complete, checking host key…")
-        log(f"Authenticated as {username!r}", "ok")
-
-        channel = client.invoke_shell(width=220, height=50)
-        time.sleep(0.5)
-        _ssh_recv_until(channel, ["Select Menu Number:", "$", "#"], timeout=5)
-
-        log("Navigating to advanced shell (Device Management → Advanced Shell)…")
-        channel.send("5\n")
-        time.sleep(0.5)
-        _ssh_recv_until(channel, ["Select Menu Number:"], timeout=8)
-        channel.send("3\n")
-        time.sleep(0.5)
-        _ssh_recv_until(channel, ["$", "#"], timeout=8)
-        log("Shell prompt reached")
-
-        log("Reading /tmp/dhcpd.leases…")
-        channel.send("cat /tmp/dhcpd.leases\n")
-        time.sleep(0.5)
-        lease_output = _ssh_recv_until(channel, ["$", "#"], timeout=10)
-        channel.close()
-
-        leases = parse_isc_leases(lease_output)
-        log(f"Found {len(leases)} active lease(s)", "ok", final=True, ok=True)
-    except Exception as e:
-        log(str(e), "err", final=True, ok=False)
-    finally:
-        client.close()
 
 
 def diagnose_api(config: dict, log_fn=None) -> None:

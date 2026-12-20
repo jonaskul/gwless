@@ -104,10 +104,9 @@ CONFIG: dict = env_config.apply(_load_config())
 
 # Defaults for missing keys
 CONFIG.setdefault("sophos", {
-    "host": "", "ssh_port": 22, "api_port": 4444,
+    "host": "", "api_port": 4444,
     "username": "admin", "password": "", "api_password": "",
-    "verify_ssl": False, "poll_interval_leases": 60, "poll_interval_config": 300,
-    "ssh_host_key": "", "ssh_enabled": False,
+    "verify_ssl": False, "poll_interval_config": 300,
 })
 CONFIG.setdefault("unifi", {
     "host": "", "port": 443, "username": "", "password": "",
@@ -153,12 +152,14 @@ _ensure_login()
 # ---------------------------------------------------------------------------
 
 # The firewall's ARP table is read over SNMPv3 this often, in a thread of its
-# own, whether leases come from syslog or SSH.
+# own.
 ARP_POLL_SECONDS = 120
 # After this many failed reads in a row the last table is no longer served.
 ARP_MAX_FAILURES = 3
 
-_cache_leases    = TTLCache(ttl=CONFIG["sophos"].get("poll_interval_leases", 60))
+# Leases come from the syslog receiver; this keeps its last answer.
+LEASES_TTL_SECONDS = 60
+_cache_leases    = TTLCache(ttl=LEASES_TTL_SECONDS)
 _cache_sophos_cfg = TTLCache(ttl=CONFIG["sophos"].get("poll_interval_config", 300))
 _cache_unifi     = TTLCache(ttl=CONFIG["unifi"].get("poll_interval", 30))
 _cache_arp       = TTLCache(ttl=ARP_POLL_SECONDS)
@@ -180,7 +181,7 @@ _unifi_client: Optional[Any] = None
 def _rebuild_caches() -> None:
     """Recreate caches with updated TTLs after config change."""
     global _cache_leases, _cache_sophos_cfg, _cache_unifi, _cache_arp, _unifi_client
-    _cache_leases    = TTLCache(ttl=CONFIG["sophos"].get("poll_interval_leases", 60))
+    _cache_leases    = TTLCache(ttl=LEASES_TTL_SECONDS)
     _cache_sophos_cfg = TTLCache(ttl=CONFIG["sophos"].get("poll_interval_config", 300))
     _cache_unifi     = TTLCache(ttl=CONFIG["unifi"].get("poll_interval", 30))
     _cache_arp       = TTLCache(ttl=ARP_POLL_SECONDS)
@@ -210,49 +211,21 @@ _start_syslog_if_enabled()
 # ---------------------------------------------------------------------------
 
 def _get_sophos_leases() -> list[dict]:
+    """
+    Active leases, from the syslog receiver (the firewall's DHCP events).
+    Until it has heard any, the last leases it gave are shown as stale.
+    """
     global _sophos_error
 
-    # Prefer syslog when receiver is active and has data
     if _syslog_receiver is not None and CONFIG.get("syslog", {}).get("enabled", False):
         leases = _syslog_receiver.get_leases()
         if leases:
             _cache_leases.set(leases)
             _sophos_error = None
             return leases
-        # Receiver is enabled but no events received yet — fall through to SSH
 
-    entry = _cache_leases.get()
-    if entry and not entry.stale:
-        return entry.data
-
-    if not CONFIG["sophos"].get("ssh_enabled", False):
-        # SSH disabled — return cached data if available, otherwise empty
-        if entry:
-            entry.stale = True
-            return entry.data
-        return []
-
-    try:
-        from .sophos import fetch_dhcp_leases_ssh
-
-        sophos_cfg = {**CONFIG["sophos"], "_save_host_key_cb": _save_ssh_host_key}
-        leases = fetch_dhcp_leases_ssh(sophos_cfg)
-        _cache_leases.set(leases)
-        _sophos_error = None
-        return leases
-    except Exception as e:
-        _sophos_error = str(e)
-        logger.error("Sophos SSH error: %s", e)
-        if entry:
-            entry.stale = True
-            return entry.data
-        return []
-
-
-def _save_ssh_host_key(fingerprint: str) -> None:
-    CONFIG["sophos"]["ssh_host_key"] = fingerprint
-    _save_config(CONFIG)
-    logger.info("TOFU: SSH host key saved to config")
+    entry = _cache_leases.get()  # stale once older than LEASES_TTL_SECONDS
+    return entry.data if entry else []
 
 
 def _snmp_enabled() -> bool:
@@ -757,8 +730,6 @@ def _masked_config() -> dict:
     cfg.setdefault("app", {}).pop("auth_password_hash", None)
     cfg["app"].pop("session_key", None)
     cfg["app"]["auth_password"] = ""
-    # Never expose internal callback
-    cfg.get("sophos", {}).pop("_save_host_key_cb", None)
     # Set in code (environment, from Ansible): shown, but not changeable here.
     cfg["locked"] = env_config.locked_names()
     return cfg
@@ -772,16 +743,12 @@ async def get_config():
 
 class SophosConfig(BaseModel):
     host:               str  = ""
-    ssh_port:           int  = 22
     api_port:           int  = 4444
     username:           str  = "admin"
     password:           str  = ""
     api_password:       str  = ""   # kept for backwards compat; falls back to password
     verify_ssl:         bool = False
-    ssh_enabled:        bool = False
-    poll_interval_leases: int = 60
     poll_interval_config: int = 300
-    ssh_host_key:       str  = ""
     # The ARP table (hosts with a fixed IP) over SNMPv3, read-only
     snmp_enabled:       bool = False
     snmp_port:          int  = Field(161, ge=1, le=65535)
@@ -910,8 +877,6 @@ async def save_config(payload: ConfigPayload, response: Response):
     if new_password:
         auth.set_password(new_cfg, new_password)
     auth.ensure_credentials(new_cfg)
-    # Preserve TOFU key — UI sends it back as-is (read-only field)
-    new_cfg["sophos"]["ssh_host_key"] = new_cfg["sophos"].get("ssh_host_key") or CONFIG.get("sophos", {}).get("ssh_host_key", "")
 
     env_config.apply(new_cfg)  # what is set in code stays as it is
     _save_config(new_cfg)
@@ -958,18 +923,6 @@ def _resolve_unifi_cfg(body: Optional[UniFiConfig]) -> dict:
     if body is None:
         return CONFIG["unifi"]
     return _fill_saved_secrets(body.dict(), "unifi", ("password",))
-
-
-@app.post("/api/test/sophos-ssh", dependencies=[Depends(_require_secret)])
-async def test_sophos_ssh(body: Optional[SophosConfig] = None):
-    """Test Sophos SSH connectivity. Accepts inline config or uses saved config."""
-    cfg = _resolve_sophos_cfg(body)
-    try:
-        from .sophos import fetch_dhcp_leases_ssh
-        leases = fetch_dhcp_leases_ssh(cfg)
-        return {"ok": True, "message": f"Connected — {len(leases)} active lease(s) found"}
-    except Exception as e:
-        return {"ok": False, "message": str(e)}
 
 
 @app.post("/api/test/sophos-api", dependencies=[Depends(_require_secret)])
@@ -1123,13 +1076,6 @@ def _make_sse_response(sync_fn):
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
-
-
-@app.post("/api/test/sophos-ssh/stream", dependencies=[Depends(_require_secret)])
-async def test_sophos_ssh_stream(body: Optional[SophosConfig] = None):
-    from .sophos import diagnose_ssh
-    cfg = _resolve_sophos_cfg(body)
-    return _make_sse_response(lambda log_fn: diagnose_ssh(cfg, log_fn))
 
 
 @app.post("/api/test/sophos-api/stream", dependencies=[Depends(_require_secret)])

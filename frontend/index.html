@@ -1145,26 +1145,10 @@ tr.data-row.selected { background: rgba(88,166,255,0.07); }
           <input id="s-apiport" type="number" value="4444" min="1" max="65535">
         </div>
       </div>
-      <div class="settings-row">
-        <div class="settings-field">
-          <label>Enable SSH access</label>
-          <input id="s-ssh-enabled" type="checkbox">
-        </div>
+      <div class="settings-row single">
         <div class="settings-field">
           <label>Verify SSL</label>
           <input id="s-ssl" type="checkbox">
-        </div>
-      </div>
-      <div id="s-ssh-section" style="display:none">
-        <div style="background:rgba(210,153,34,0.12);border:1px solid rgba(210,153,34,0.3);border-radius:6px;padding:8px 12px;font-size:12px;color:var(--amber);margin-bottom:10px">
-          ⚠ SSH requires a full admin account with access to the advanced shell.
-          A read-only API account is sufficient without SSH.
-        </div>
-        <div class="settings-row single">
-          <div class="settings-field">
-            <label>SSH Port</label>
-            <input id="s-sshport" type="number" value="22" min="1" max="65535" style="max-width:120px">
-          </div>
         </div>
       </div>
       <div class="settings-row single">
@@ -1177,7 +1161,7 @@ tr.data-row.selected { background: rgba(88,166,255,0.07); }
         <p style="color:var(--text-muted);font-size:12px;margin:0 0 10px">
           Hosts with an address set on themselves never ask for a DHCP lease. Gwless finds them in the
           firewall's ARP table, read every 2 minutes over SNMPv3. An SNMPv3 user on SFOS can only read,
-          so no admin account or SSH is needed for this.
+          so no admin account is needed for this.
         </p>
         <div class="settings-row">
           <div class="settings-field">
@@ -1230,7 +1214,6 @@ tr.data-row.selected { background: rgba(88,166,255,0.07); }
       </div>
       <div class="settings-test-row">
         <button class="btn-test" onclick="testConnection('sophos-api')">Test API</button>
-        <button class="btn-test" id="btn-test-sophos-ssh" onclick="testConnection('sophos-ssh')" style="display:none">Test SSH</button>
         <button class="btn-test" id="btn-test-sophos-snmp" onclick="testConnection('sophos-snmp')" style="display:none">Test SNMP</button>
         <span id="test-sophos-result" class="test-result"></span>
       </div>
@@ -1241,8 +1224,8 @@ tr.data-row.selected { background: rgba(88,166,255,0.07); }
     <div class="settings-section" data-tab="sophos" style="display:none">
       <div class="settings-section-title">Syslog DHCP Events</div>
       <p style="color:var(--text-muted);font-size:12px;margin:0 0 10px">
-        Gwless can listen for UDP syslog messages from Sophos SFOS to track DHCP leases in real time —
-        no SSH admin access required. When enabled and receiving events, syslog is preferred over SSH.
+        Gwless learns the active DHCP leases from the UDP syslog messages Sophos SFOS sends, in real time.
+        This is where leases come from: with the receiver off, only reservations are shown.
       </p>
       <div class="settings-row triple">
         <div class="settings-field">
@@ -2432,13 +2415,6 @@ function initEvents() {
     fetchClients().then(startCountdown);
   });
 
-  // SSH toggle — show/hide SSH section and Test SSH button
-  document.getElementById('s-ssh-enabled').addEventListener('change', function() {
-    const show = this.checked;
-    document.getElementById('s-ssh-section').style.display = show ? '' : 'none';
-    document.getElementById('btn-test-sophos-ssh').style.display = show ? '' : 'none';
-  });
-
   // SNMP toggle — show/hide SNMP section and Test SNMP button
   document.getElementById('s-snmp-enabled').addEventListener('change', function() {
     const show = this.checked;
@@ -2670,11 +2646,6 @@ async function openSettings() {
     document.getElementById('s-pass').value    = s.password || '';
     document.getElementById('s-apiport').value = s.api_port ?? 4444;
     document.getElementById('s-ssl').checked   = !!s.verify_ssl;
-    const sshOn = !!s.ssh_enabled;
-    document.getElementById('s-ssh-enabled').checked = sshOn;
-    document.getElementById('s-sshport').value = s.ssh_port ?? 22;
-    document.getElementById('s-ssh-section').style.display = sshOn ? '' : 'none';
-    document.getElementById('btn-test-sophos-ssh').style.display = sshOn ? '' : 'none';
     const snmpOn = !!s.snmp_enabled;
     document.getElementById('s-snmp-enabled').checked    = snmpOn;
     document.getElementById('s-snmp-user').value         = s.snmp_username || '';
@@ -2847,10 +2818,8 @@ function _collectSophosPayload() {
     username:           document.getElementById('s-user').value.trim(),
     password:           document.getElementById('s-pass').value,
     api_password:       '',
-    ssh_port:           parseInt(document.getElementById('s-sshport').value, 10) || 22,
     api_port:           parseInt(document.getElementById('s-apiport').value, 10) || 4444,
     verify_ssl:         document.getElementById('s-ssl').checked,
-    ssh_enabled:        document.getElementById('s-ssh-enabled').checked,
     snmp_enabled:       document.getElementById('s-snmp-enabled').checked,
     snmp_port:          parseInt(document.getElementById('s-snmp-port').value, 10) || 161,
     snmp_username:      document.getElementById('s-snmp-user').value.trim(),
@@ -2858,7 +2827,6 @@ function _collectSophosPayload() {
     snmp_auth_password: document.getElementById('s-snmp-authpass').value,
     snmp_priv_protocol: document.getElementById('s-snmp-privproto').value,
     snmp_priv_password: document.getElementById('s-snmp-privpass').value,
-    poll_interval_leases: 60,
     poll_interval_config: 300,
   };
 }

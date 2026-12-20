@@ -287,7 +287,6 @@ def test_a_good_read_clears_the_error(client, monkeypatch):
 
 def test_no_arp_without_snmp(client, monkeypatch):
     import backend.snmp_arp as snmp_arp
-    main.CONFIG["sophos"]["ssh_enabled"] = True  # SSH alone no longer reads the ARP table
     monkeypatch.setattr(snmp_arp, "fetch_arp_snmp", lambda cfg: pytest.fail("SNMP used"))
     main._arp_error = "old"
     main.poll_arp_once()
@@ -313,6 +312,20 @@ def test_unknown_snmp_algorithm_is_refused(client, monkeypatch):
     del cfg["locked"]
     cfg["sophos"]["snmp_auth_protocol"] = "SHA1"
     assert client.post("/api/config", json=cfg).status_code == 422
+
+
+def test_old_ssh_settings_are_dropped_at_save(client, monkeypatch):
+    main.CONFIG["sophos"].update(ssh_enabled=True, ssh_port=22, ssh_host_key="ab12",
+                                 poll_interval_leases=60)
+    monkeypatch.setattr(main, "_save_config", lambda cfg: None)
+    cfg = client.get("/api/config").json()
+    del cfg["locked"]
+    assert client.post("/api/config", json=cfg).status_code == 200
+    assert not {"ssh_enabled", "ssh_port", "ssh_host_key", "poll_interval_leases"} & set(main.CONFIG["sophos"])
+
+
+def test_there_is_no_ssh_test(client):
+    assert client.post("/api/test/sophos-ssh/stream", json={}).status_code in (404, 405)
 
 
 @pytest.mark.parametrize("port", [0, 65536])

@@ -33,9 +33,8 @@ The LXC container needs outbound internet access on first start to download Pyth
 
 **Data sources**
 - Sophos XML API — DHCP server config, static reservations, VLAN IDs
-- Sophos SSH — `/tmp/dhcpd.leases` (optional, requires full-admin)
 - Sophos SNMPv3 — the ARP table (optional, read-only), see [Hosts with a fixed IP](#hosts-with-a-fixed-ip-snmpv3)
-- Sophos UDP syslog — real-time DHCP events, no SSH required, SQLite-persisted
+- Sophos UDP syslog — the active DHCP leases, from real-time DHCP events, SQLite-persisted
 - UniFi Proxy API — live client list, WLAN/port, signal, uptime
 
 **History & events**
@@ -94,7 +93,7 @@ The role can give gwless its login password and its Sophos and UniFi accounts, f
 | Role variable | Environment (`/etc/gwless/env`) | What |
 |---|---|---|
 | `gwless_password` | `GWLESS_PASSWORD` | The dashboard password (user `admin`) |
-| `gwless_sophos.host` / `.username` / `.password` | `GWLESS_SOPHOS_HOST` / `_USERNAME` / `_PASSWORD` | The Sophos XGS (SSH and XML API) |
+| `gwless_sophos.host` / `.username` / `.password` | `GWLESS_SOPHOS_HOST` / `_USERNAME` / `_PASSWORD` | The Sophos XGS (XML API) |
 | `gwless_sophos.snmp_username` / `.snmp_auth_password` / `.snmp_priv_password` | `GWLESS_SOPHOS_SNMP_USERNAME` / `_SNMP_AUTH_PASSWORD` / `_SNMP_PRIV_PASSWORD` | The SNMPv3 user that reads the ARP table (turn it on and pick the algorithms on the page) |
 | `gwless_unifi.host` / `.username` / `.password` | `GWLESS_UNIFI_HOST` / `_USERNAME` / `_PASSWORD` | The UniFi controller |
 
@@ -131,15 +130,9 @@ Make a release on GitHub's Releases page with a new tag `v<VERSION>` (e.g. `v0.3
 
 ## Syslog DHCP Events
 
-An optional embedded UDP syslog receiver lets Sophos push DHCP events in real time — no SSH admin access required.
+An embedded UDP syslog receiver lets Sophos push DHCP events in real time. This is where gwless gets the active leases: with the receiver off, only reservations (XML API) and fixed-IP hosts (SNMP) are listed. Leases are kept in SQLite, so they survive restarts. A new install learns a lease when the client next asks for or renews it, so the list fills within one lease time.
 
-| | SSH | Syslog |
-|---|---|---|
-| Permission required | Full admin + Advanced Shell | Any admin (Log Settings access) |
-| Latency | Poll interval (60 s default) | Real-time (seconds) |
-| Survives restarts | Re-polled on startup | SQLite-backed |
-
-When syslog has received at least one event it takes priority over SSH. SSH remains as fallback until then.
+Before 0.6.0 gwless could also read `/tmp/dhcpd.leases` over SSH, as a full admin with the advanced shell. That is gone: gwless never logs in to the firewall over SSH.
 
 ### Setup
 
@@ -205,7 +198,7 @@ Settings never sends saved passwords back to the browser. The **Test** buttons u
 
 ### Hosts with a fixed IP (SNMPv3)
 
-A host with its address set on itself (no DHCP lease, no reservation) never shows up in the leases. The firewall still learns its MAC as soon as it sends anything through it, so with **Find hosts with a fixed IP (SNMPv3)** ticked under Settings → Sophos, gwless reads the firewall's ARP table every 2 minutes over SNMPv3 and lists those hosts as lease type *Fixed IP*. This is independent of SSH and syslog.
+A host with its address set on itself (no DHCP lease, no reservation) never shows up in the leases. The firewall still learns its MAC as soon as it sends anything through it, so with **Find hosts with a fixed IP (SNMPv3)** ticked under Settings → Sophos, gwless reads the firewall's ARP table every 2 minutes over SNMPv3 and lists those hosts as lease type *Fixed IP*. This is independent of syslog.
 
 - **Read-only.** SFOS's SNMP agent only answers queries and sends traps; there is no SNMP write access, so the SNMPv3 user cannot change anything. No admin account or shell is needed.
 - **What is read:** the standard IP-MIB neighbour table (`ipNetToPhysicalTable`, with each entry's state; `ipNetToMediaTable` if the agent has no state table) and interface names (`ifDescr`) for the VLAN. A host whose entry is reachable, delay or probe counts as online; a stale entry lists the host without making it online.
@@ -220,10 +213,6 @@ On the Sophos (SFOS 22):
 3. **Administration → Device access**: tick **SNMP** for the zone gwless is in (LAN). Never for WAN.
 4. In gwless, enter the same username, algorithms and passwords and press **Test SNMP**.
 
-### SSH Host Key Pinning
-
-On first SSH connection the host key fingerprint is saved to `config.yaml` under `sophos.ssh_host_key` and verified on every subsequent connection. Clear this field to re-trust after a firmware reinstall.
-
 ---
 
 ## Configuration
@@ -235,14 +224,10 @@ All settings can be managed from the **⚙ Settings** panel. Direct file referen
 | Key | Default | Description |
 |-----|---------|-------------|
 | `host` | — | Sophos XGS IP or hostname |
-| `username` | `admin` | Sophos admin user (API and SSH) |
-| `password` | — | Sophos password (API and SSH) |
+| `username` | `admin` | Sophos API user (read-only is enough unless you create or remove reservations from gwless) |
+| `password` | — | Sophos API password |
 | `api_password` | — | Optional separate WebAdmin API password — falls back to `password` |
 | `api_port` | `4444` | WebAdmin API port |
-| `ssh_enabled` | `false` | Enable SSH access (requires full admin) |
-| `ssh_port` | `22` | SSH port |
-| `ssh_host_key` | — | SSH host key fingerprint (auto-populated on first connect) |
-| `poll_interval_leases` | `60` | Seconds between SSH lease refresh |
 | `poll_interval_config` | `300` | Seconds between XML API config refresh |
 | `verify_ssl` | `false` | Verify Sophos TLS certificate |
 | `snmp_enabled` | `false` | Read the ARP table over SNMPv3 (hosts with a fixed IP) |
@@ -345,10 +330,8 @@ All settings can be managed from the **⚙ Settings** panel. Direct file referen
 | `POST /api/restart` | Restart the gwless service |
 | `POST /api/sophos/dhcp/reserve` | Create a static DHCP reservation |
 | `POST /api/sophos/dhcp/unreserve` | Remove a static DHCP reservation |
-| `POST /api/test/sophos-ssh` | Test Sophos SSH |
 | `POST /api/test/sophos-api` | Test Sophos XML API |
 | `POST /api/test/unifi` | Test UniFi connectivity |
-| `POST /api/test/sophos-ssh/stream` | Test Sophos SSH — live log (SSE) |
 | `POST /api/test/sophos-api/stream` | Test Sophos XML API — live log (SSE) |
 | `POST /api/test/sophos-snmp/stream` | Test Sophos SNMPv3 (ARP table) — live log (SSE) |
 | `POST /api/test/unifi/stream` | Test UniFi — live log (SSE) |

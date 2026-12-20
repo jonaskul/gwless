@@ -94,7 +94,7 @@ def merge_clients(
     Merge Sophos and UniFi data into unified client records.
 
     Args:
-        sophos_leases: Active dynamic leases from Sophos SSH.
+        sophos_leases: Active dynamic leases (from the syslog receiver).
         sophos_static: Static DHCP reservations from Sophos XML API.
         unifi_clients: Active clients from UniFi stat/sta endpoint.
         unifi_aps: Dict mapping AP MAC -> AP name.

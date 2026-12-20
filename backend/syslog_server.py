@@ -2,7 +2,7 @@
 Embedded UDP syslog receiver for Gwless.
 
 Listens for syslog datagrams from Sophos SFOS and extracts DHCP events
-(Acknowledge, Release) to maintain a live lease table — no SSH required.
+(Acknowledge, Release) to maintain a live lease table.
 
 Sophos SFOS syslog DHCP messages are key=value pairs. What the parser relies on:
   log_component / log_subtype   must contain "dhcp" (SFOS 22: "DHCP Server")
@@ -70,7 +70,7 @@ class SyslogReceiver:
 
     Call start() after construction. Call stop() on shutdown.
     Use get_leases() to retrieve the current active leases as a list of dicts
-    compatible with parse_isc_leases() output (for the merger).
+    of {mac, ip, hostname, ...} dicts (for the merger).
     """
 
     def __init__(self, bind_host: str = "0.0.0.0", port: int = 514) -> None:

@@ -1,14 +1,11 @@
 sophos:
   host: ""                      # Sophos XGS IP or hostname — configure in the web UI
-  ssh_port: 22
   api_port: 4444
   username: admin
   password: ""                  # Set via Settings in the dashboard
   # api_password: ""            # Optional: separate WebAdmin API password. Defaults to 'password' above.
   verify_ssl: false
-  poll_interval_leases: 60      # seconds between SSH lease refresh
   poll_interval_config: 300     # seconds between XML API config refresh
-  # ssh_host_key: ""            # Auto-populated on first SSH connect (TOFU). Clear to re-trust a changed key.
   # Hosts with a fixed IP: the firewall's ARP table over SNMPv3 (read-only)
   snmp_enabled: false
   snmp_port: 161
@@ -41,4 +38,4 @@ syslog:
   bind_host: "0.0.0.0"         # Listen address (0.0.0.0 = all interfaces)
   # Configure Sophos: Logging & Monitoring → Log Settings → add this container's IP,
   # Protocol UDP, Port 514, Format Default. Enable "Event" logs with DHCP component.
-  # When enabled, syslog is preferred over SSH for live DHCP lease data.
+  # Active leases come only from syslog: with it off, only reservations are shown.
