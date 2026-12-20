@@ -1,3 +1,9 @@
+## v0.6.2 — 2026-12-20
+
+- fix: settings saved while UniFi or the XML API was being read could leave gwless using the old UniFi login (and site) until a restart, and that round's old data went into the new cache. A round now notes the settings it started with and drops its result and its login if they changed meanwhile.
+- fix: after a save, the table waited for two full read rounds instead of one.
+- fix: the ↻ button now reads UniFi and Sophos again (`/api/refresh`) before reloading, as 0.6.1's notes said.
+
 ## v0.6.1 — 2026-12-20
 
 - feat: the dashboard warns when the syslog receiver is off, since active DHCP leases now come only from syslog (`syslog_enabled` in `/api/clients`).
