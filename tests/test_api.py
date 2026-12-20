@@ -505,3 +505,50 @@ def test_a_save_mid_round_drops_the_old_unifi_login(client, monkeypatch):
     main.refresh_unifi()
     assert made == ["old-site", "new-site"]
     assert main._unifi_client is not None and main._get_unifi_data()["clients"]
+
+
+def test_save_then_refresh_needs_one_round(client, poll_thread):
+    """The page saves, then calls /api/refresh: the table must then show
+    at once, not wait for another round."""
+    import threading
+    import time
+    calls, gate = poll_thread
+    client.get("/api/clients")
+    gate.clear()                # the round the save starts hangs in UniFi
+    main._rebuild_caches()
+    time.sleep(0.2)
+    done = []
+    t = threading.Thread(target=lambda: done.append(client.get("/api/refresh").status_code))
+    t.start()
+    time.sleep(0.2)
+    gate.set()
+    t.join(10)
+    assert done == [200]
+    assert main._polled_since_reset  # the next /api/clients does not wait
+
+
+def test_refresh_waits_for_a_round_started_after_it(client, poll_thread, monkeypatch):
+    import threading
+    import time
+    calls, gate = poll_thread
+    client.get("/api/clients")
+    starts = []
+    inner = main.refresh_unifi
+
+    def timed():
+        starts.append(time.monotonic())
+        inner()
+
+    monkeypatch.setattr(main, "refresh_unifi", timed)
+    gate.clear()
+    main._poll_wakeup.set()     # a round starts and hangs in UniFi
+    time.sleep(0.2)
+    called_at = time.monotonic()
+    done = []
+    t = threading.Thread(target=lambda: done.append(client.get("/api/refresh").status_code))
+    t.start()
+    time.sleep(0.2)
+    gate.set()
+    t.join(10)
+    # Not just the round that was already running: one that began after the call.
+    assert done == [200] and any(s > called_at for s in starts)

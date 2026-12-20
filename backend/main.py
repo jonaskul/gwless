@@ -194,6 +194,7 @@ _poll_wakeup = threading.Event()      # set: read both sources now
 _poll_thread: Optional[threading.Thread] = None
 _poll_cond = threading.Condition()
 _poll_cycles = 0                       # finished poll rounds
+_poll_started = 0                      # started poll rounds
 _polled_since_reset = False            # a round finished since start / settings saved
 _config_gen = 0                        # +1 on every settings save (see _rebuild_caches)
 
@@ -207,8 +208,9 @@ _unifi_client: Optional[Any] = None
 def _rebuild_caches() -> None:
     """Recreate caches with updated TTLs after config change."""
     global _cache_leases, _cache_sophos_cfg, _cache_unifi, _cache_arp, _unifi_client
-    global _polled_since_reset, _config_gen
+    global _polled_since_reset, _config_gen, _sophos_error, _unifi_error
     with _poll_cond:
+        _sophos_error = _unifi_error = None
         # A poll round still running with the old settings sees the new
         # generation and throws its result (and its UniFi login) away.
         _config_gen += 1
@@ -218,7 +220,7 @@ def _rebuild_caches() -> None:
         _cache_arp       = TTLCache(ttl=ARP_POLL_SECONDS)
         _unifi_client    = None  # force re-auth on next fetch
         _polled_since_reset = False
-    _poll_wakeup.set()
+        _poll_wakeup.set()  # under the lock: the loop takes wakeup and generation together
 
 
 def _start_syslog_if_enabled() -> None:
@@ -397,13 +399,17 @@ def refresh_unifi() -> None:
 def _poll_loop(stop: Optional[threading.Event] = None) -> None:
     """Read UniFi and the XML API, each on its interval, or both at once when
     woken (refresh, settings saved, reservation changed). stop: for tests."""
-    global _poll_cycles, _polled_since_reset
+    global _poll_cycles, _poll_started, _polled_since_reset
     next_unifi = next_sophos = 0.0
     while stop is None or not stop.is_set():
-        forced = _poll_wakeup.is_set()
-        _poll_wakeup.clear()
+        # Wakeup and generation are taken together: a save sets both under
+        # the lock, so it either wakes this round (which then reads both
+        # sources with the new settings) or the next one.
         with _poll_cond:
+            forced = _poll_wakeup.is_set()
+            _poll_wakeup.clear()
             round_gen = _config_gen
+            _poll_started += 1
         now = time.monotonic()
         if forced or now >= next_unifi:
             try:
@@ -435,11 +441,12 @@ def _start_poll_thread() -> None:
 
 
 def _wait_for_poll_round(timeout: float) -> None:
-    """Block until the poll thread finishes a round that started after now."""
+    """Block until the poll thread finishes a round that started after now
+    (not one already running, which may have read a source before the call)."""
     with _poll_cond:
-        start = _poll_cycles
+        started = _poll_started
         _poll_wakeup.set()
-        _poll_cond.wait_for(lambda: _poll_cycles > start, timeout)
+        _poll_cond.wait_for(lambda: _poll_cycles > started, timeout)
 
 
 async def _await_first_poll(timeout: float = 20) -> None:
@@ -975,7 +982,7 @@ async def save_config(payload: ConfigPayload, response: Response):
     Save configuration. Password fields containing the masked sentinel are
     kept from the existing config (not overwritten).
     """
-    global CONFIG, _sophos_error, _unifi_error
+    global CONFIG
 
     new_cfg = payload.model_dump() if hasattr(payload, "model_dump") else payload.dict()
 
@@ -1013,9 +1020,7 @@ async def save_config(payload: ConfigPayload, response: Response):
     env_config.apply(new_cfg)  # what is set in code stays as it is
     _save_config(new_cfg)
     CONFIG = new_cfg
-    _sophos_error = None
-    _unifi_error  = None
-    _rebuild_caches()
+    _rebuild_caches()  # also clears the source errors
     _start_syslog_if_enabled()
     _arp_wakeup.set()  # read the ARP table again with the new settings
     if new_password:
