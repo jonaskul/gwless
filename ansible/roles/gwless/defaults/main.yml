@@ -46,6 +46,11 @@ gwless_unifi:
   host: ""
   username: ""
   password: ""
+# Proxmox VE, for guest names by MAC: an API token with role PVEAuditor.
+gwless_proxmox:
+  host: ""
+  token_id: ""       # user@realm!tokenname
+  token_secret: ""
 
 # More environment for the service.
 gwless_env: {}

@@ -1089,6 +1089,7 @@ tr.data-row.selected { background: rgba(88,166,255,0.07); }
       <button class="settings-tab-btn active" data-tab="general" onclick="switchTab('general')">General</button>
       <button class="settings-tab-btn" data-tab="unifi" onclick="switchTab('unifi')">UniFi</button>
       <button class="settings-tab-btn" data-tab="sophos" onclick="switchTab('sophos')">Sophos</button>
+      <button class="settings-tab-btn" data-tab="proxmox" onclick="switchTab('proxmox')">Proxmox</button>
       <button class="settings-tab-btn" data-tab="app" onclick="switchTab('app')">App</button>
       <button class="settings-tab-btn" data-tab="update" onclick="switchTab('update')">Update</button>
       <button class="settings-tab-btn" data-tab="backup" onclick="switchTab('backup')">Backup</button>
@@ -1302,6 +1303,48 @@ tr.data-row.selected { background: rgba(88,166,255,0.07); }
         <span id="test-unifi-result" class="test-result"></span>
       </div>
       <div id="log-unifi" class="live-log" hidden></div>
+    </div>
+
+    <!-- Proxmox -->
+    <div class="settings-section" data-tab="proxmox" style="display:none">
+      <div class="settings-section-title">Proxmox VE — guest names</div>
+      <p style="color:var(--text-muted);font-size:12px;margin:0 0 10px">
+        Optional. Gwless reads the names of the VMs and containers and their MAC addresses every 10 minutes,
+        and shows a guest's name where DHCP gave none (for example a guest with a fixed IP).
+        The API token only needs to read: role <strong>PVEAuditor</strong> on <code>/</code>.
+      </p>
+      <div class="settings-row">
+        <div class="settings-field">
+          <label>Host / URL</label>
+          <input id="p-host" type="text" placeholder="10.250.50.10 or https://pve:8006" autocomplete="off">
+        </div>
+        <div class="settings-field">
+          <label>Verify SSL</label>
+          <input id="p-ssl" type="checkbox">
+        </div>
+      </div>
+      <div class="settings-row">
+        <div class="settings-field">
+          <label>API token ID</label>
+          <input id="p-tokenid" type="text" placeholder="gwless@pve!gwless" autocomplete="off">
+        </div>
+        <div class="settings-field">
+          <label>API token secret</label>
+          <input id="p-secret" type="password" placeholder="••••••••" autocomplete="new-password">
+        </div>
+      </div>
+      <details style="margin-top:4px;margin-bottom:8px">
+        <summary style="cursor:pointer;font-size:12px;color:var(--accent);user-select:none">How to make the token</summary>
+        <pre style="font-size:11px;color:var(--text-muted);margin:8px 0 0;white-space:pre-wrap">pveum user add gwless@pve --comment "gwless: guest names"
+pveum acl modify / --users gwless@pve --roles PVEAuditor
+pveum user token add gwless@pve gwless --privsep 0</pre>
+        <p style="font-size:12px;color:var(--text-muted);margin:6px 0 0">Run on the Proxmox host. The last command prints the secret once.</p>
+      </details>
+      <div class="settings-test-row">
+        <button class="btn-test" onclick="testConnection('proxmox')">Test Proxmox</button>
+        <span id="test-proxmox-result" class="test-result"></span>
+      </div>
+      <div id="log-proxmox" class="live-log" hidden></div>
     </div>
 
     <!-- App -->
@@ -1520,6 +1563,7 @@ async function fetchClients() {
       age: data.unifi_age_seconds,
     };
     state.arpError = data.arp_error || null;
+    state.proxmoxError = data.proxmox_error || null;
     state.syslogOff = data.syslog_enabled === false;
 
     applyFilters();
@@ -1780,6 +1824,9 @@ function updateAlerts() {
   const alerts = document.getElementById('alerts');
   const items = [];
 
+  if (state.proxmoxError) {
+    items.push(`<div class="alert alert-amber">⚠ Could not read the guest names from Proxmox: ${esc(state.proxmoxError)}</div>`);
+  }
   if (state.syslogOff) {
     items.push(`<div class="alert alert-amber">⚠ The syslog receiver is off, so active DHCP leases are not shown (only reservations and fixed-IP hosts). Turn it on under ⚙ Settings → Sophos.</div>`);
   }
@@ -2001,6 +2048,17 @@ function buildPanelContent(c) {
         <button class="remove-static-btn" data-mac="${esc(s.mac)}" data-scope="${esc(s.scope_name)}">✕ Remove static</button>
         <span class="remove-static-status"></span>
       </div>` : ''}
+    </div>`;
+  }
+
+  // Proxmox guest
+  if (c.proxmox) {
+    const g = c.proxmox;
+    html += `<div class="panel-section">
+      <div class="panel-section-title">Proxmox</div>
+      ${kvRow('Name', g.name || '—', true)}
+      ${kvRow(g.type === 'lxc' ? 'Container' : 'VM', String(g.vmid ?? '—'), true)}
+      ${kvRow('Node', g.node || '—', false)}
     </div>`;
   }
 
@@ -2665,6 +2723,12 @@ async function openSettings() {
     document.getElementById('s-snmp-section').style.display = snmpOn ? '' : 'none';
     document.getElementById('btn-test-sophos-snmp').style.display = snmpOn ? '' : 'none';
 
+    const px = cfg.proxmox || {};
+    document.getElementById('p-host').value    = px.host || '';
+    document.getElementById('p-tokenid').value = px.token_id || '';
+    document.getElementById('p-secret').value  = px.token_secret || '';
+    document.getElementById('p-ssl').checked   = !!px.verify_ssl;
+
     const sl = cfg.syslog || {};
     document.getElementById('sl-enabled').checked   = !!sl.enabled;
     document.getElementById('sl-port').value         = sl.port ?? 514;
@@ -2691,6 +2755,7 @@ async function openSettings() {
       'sophos.host': 's-host', 'sophos.username': 's-user', 'sophos.password': 's-pass',
       'sophos.snmp_username': 's-snmp-user', 'sophos.snmp_auth_password': 's-snmp-authpass',
       'sophos.snmp_priv_password': 's-snmp-privpass',
+      'proxmox.host': 'p-host', 'proxmox.token_id': 'p-tokenid', 'proxmox.token_secret': 'p-secret',
       'unifi.host': 'u-host', 'unifi.username': 'u-user', 'unifi.password': 'u-pass',
       'app.auth_password': 'a-auth-pass',
     };
@@ -2839,6 +2904,15 @@ function _collectSophosPayload() {
   };
 }
 
+function _collectProxmoxPayload() {
+  return {
+    host:         document.getElementById('p-host').value.trim(),
+    token_id:     document.getElementById('p-tokenid').value.trim(),
+    token_secret: document.getElementById('p-secret').value,
+    verify_ssl:   document.getElementById('p-ssl').checked,
+  };
+}
+
 function _collectUniFiPayload() {
   return {
     host:         document.getElementById('u-host').value.trim(),
@@ -2853,8 +2927,9 @@ function _collectUniFiPayload() {
 
 async function testConnection(target) {
   const isSophos = target.startsWith('sophos');
-  const resultEl = document.getElementById(isSophos ? 'test-sophos-result' : 'test-unifi-result');
-  const logEl    = document.getElementById(isSophos ? 'log-sophos' : 'log-unifi');
+  const group    = isSophos ? 'sophos' : target;  // sophos, unifi or proxmox
+  const resultEl = document.getElementById('test-' + group + '-result');
+  const logEl    = document.getElementById('log-' + group);
 
   logEl.innerHTML = '';
   logEl.hidden = false;
@@ -2864,7 +2939,8 @@ async function testConnection(target) {
   const btn = event.target;
   btn.disabled = true;
 
-  const body = isSophos ? _collectSophosPayload() : _collectUniFiPayload();
+  const body = isSophos ? _collectSophosPayload()
+    : target === 'proxmox' ? _collectProxmoxPayload() : _collectUniFiPayload();
 
   try {
     const resp = await fetch('/api/test/' + target + '/stream', {
@@ -2932,6 +3008,7 @@ async function applySettings() {
     sophos: _collectSophosPayload(),
     syslog: _collectSyslogPayload(),
     unifi:  _collectUniFiPayload(),
+    proxmox: _collectProxmoxPayload(),
     app: {
       port:               8080,
       log_level:          document.getElementById('a-loglevel').value,

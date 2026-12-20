@@ -96,6 +96,7 @@ The role can give gwless its login password and its Sophos and UniFi accounts, f
 | `gwless_sophos.host` / `.username` / `.password` | `GWLESS_SOPHOS_HOST` / `_USERNAME` / `_PASSWORD` | The Sophos XGS (XML API) |
 | `gwless_sophos.snmp_username` / `.snmp_auth_password` / `.snmp_priv_password` | `GWLESS_SOPHOS_SNMP_USERNAME` / `_SNMP_AUTH_PASSWORD` / `_SNMP_PRIV_PASSWORD` | The SNMPv3 user that reads the ARP table (turn it on and pick the algorithms on the page) |
 | `gwless_unifi.host` / `.username` / `.password` | `GWLESS_UNIFI_HOST` / `_USERNAME` / `_PASSWORD` | The UniFi controller |
+| `gwless_proxmox.host` / `.token_id` / `.token_secret` | `GWLESS_PROXMOX_HOST` / `_TOKEN_ID` / `_TOKEN_SECRET` | Proxmox VE, for guest names (API token with PVEAuditor) |
 
 A value given this way wins over what the page saved. The page shows the field locked. A Sophos or UniFi value is never written to `config.yaml` or put in a backup; the login password is kept there only as its scrypt hash, as a password set on the page is. With the Sophos password given, the older `sophos.api_password` is emptied, so the XML API uses the same password. To change a value, change it where it comes from and run the role again. A value left empty is set on the page: if it was given before, the field is then empty until it is filled in again there, while the login keeps the last password given. `GWLESS_PASSWORD` must be at least 8 characters, or gwless does not start. With `gwless_password` set, `reset-password.sh` refuses and points there instead.
 
@@ -204,7 +205,7 @@ A host with its address set on itself (no DHCP lease, no reservation) never show
 - **What is read:** the standard IP-MIB neighbour table (`ipNetToPhysicalTable`, with each entry's state; `ipNetToMediaTable` if the agent has no state table) and interface names (`ifDescr`) for the VLAN. A host whose entry is reachable, delay or probe counts as online; a stale entry lists the host without making it online.
 - Only private (RFC 1918) addresses are kept, so if the XGS's WAN port has a private address, the router on that side is listed too.
 - The table is read in a thread of its own, never while a page waits. A failed read is shown as an amber alert; after 3 failed reads in a row the last table is no longer shown.
-- A host's name is the PTR record of its address (looked up from the gwless container's DNS servers): add one in DNS, or give the host a display name in the dashboard.
+- A host's name, when DHCP gave none, comes from (in this order): its Proxmox guest name, if [Proxmox](#guest-names-from-proxmox) is set up (a DHCP hostname still wins over it); the PTR record of its address (from the gwless container's DNS servers); its NetBIOS name, asked of the host itself (UDP 137, as `nbtstat -A` does; Windows answers when NetBIOS over TCP/IP is on and its firewall lets it). PTR and NetBIOS names are cached for an hour. Or give the host a display name in the dashboard.
 
 On the Sophos (SFOS 22):
 
@@ -212,6 +213,18 @@ On the Sophos (SFOS 22):
 2. Under **SNMPv3**, **Add** a user (letters only, e.g. `gwless`): tick **Accept queries**, leave **Send traps** off. Encryption **AES** and authentication **SHA256**, each with its own password of at least 12 characters. The *Authorized hosts* list is only used for traps: SFOS answers queries from any address that has the right user and passwords.
 3. **Administration → Device access**: tick **SNMP** for the zone gwless is in (LAN). Never for WAN.
 4. In gwless, enter the same username, algorithms and passwords and press **Test SNMP**.
+
+### Guest names from Proxmox
+
+Many fixed-IP hosts are Proxmox VMs and containers. With Settings → Proxmox filled in, gwless reads every guest's name and MAC addresses every 10 minutes and uses the name where DHCP gave none; the detail panel shows the guest's ID and node. The token only needs to read. On the Proxmox host:
+
+```bash
+pveum user add gwless@pve --comment "gwless: guest names"
+pveum acl modify / --users gwless@pve --roles PVEAuditor
+pveum user token add gwless@pve gwless --privsep 0   # prints the secret once
+```
+
+Then enter the host (`10.250.50.10` or `https://pve:8006`), the token ID `gwless@pve!gwless` and the secret, and press **Test Proxmox**.
 
 ---
 

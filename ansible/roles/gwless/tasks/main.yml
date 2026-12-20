@@ -22,6 +22,7 @@
       {{ [gwless_password | string]
          + ((gwless_sophos | default({})).values() | map('string') | list)
          + ((gwless_unifi | default({})).values() | map('string') | list)
+         + ((gwless_proxmox | default({})).values() | map('string') | list)
          + (gwless_env.values() | map('string') | list) }}
   no_log: true
 

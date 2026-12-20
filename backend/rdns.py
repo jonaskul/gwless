@@ -2,7 +2,9 @@
 Reverse DNS names for hosts that only the ARP table knows.
 
 A host with its address set on itself sends no DHCP hostname, so its name is
-looked up as a PTR record instead. Lookups run in the background: names()
+looked up as a PTR record instead, and failing that by asking the host
+itself for its NetBIOS name (what Windows answers to `nbtstat -A`; UDP 137,
+one packet each way). Lookups run in the background: names()
 answers at once from the cache and queues what it does not know, so a slow
 or missing DNS server never holds up the client list. A name shows up on the
 next refresh after its lookup finishes.
@@ -10,7 +12,9 @@ next refresh after its lookup finishes.
 from __future__ import annotations
 
 import logging
+import os
 import socket
+import struct
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -18,6 +22,8 @@ from concurrent.futures import ThreadPoolExecutor
 logger = logging.getLogger(__name__)
 
 TTL_SECONDS = 3600  # names (and "no name") are looked up again after an hour
+NETBIOS_PORT = 137
+NETBIOS_TIMEOUT = 1.0
 
 _lock = threading.Lock()
 _cache: dict[str, tuple[str, float]] = {}  # ip -> (short name or "", looked up at)
@@ -30,6 +36,48 @@ def _short(name: str) -> str:
     return name.split(".", 1)[0] if name else ""
 
 
+# NetBIOS node status request for "*" (RFC 1002 4.2.17): header, the
+# encoded name "*" padded with zero bytes, type NBSTAT, class IN.
+_NBSTAT_NAME = b"\x20" + b"CK" + b"AA" * 15 + b"\x00"
+_NBSTAT_QUESTION = _NBSTAT_NAME + b"\x00\x21\x00\x01"
+
+
+def parse_node_status(data: bytes, tid: bytes) -> str:
+    """The host's own name (a unique name with suffix 0x00) from a node
+    status response, or ""."""
+    if len(data) < 57 or data[:2] != tid:
+        return ""
+    # The answer repeats the question's name (34 bytes) after the header.
+    off = 12 + len(_NBSTAT_NAME) + 2 + 2 + 4  # type, class, TTL
+    rdlength = struct.unpack(">H", data[off:off + 2])[0]
+    count = data[off + 2]
+    entries = data[off + 3:off + 2 + rdlength]
+    for i in range(count):
+        entry = entries[i * 18:(i + 1) * 18]
+        if len(entry) < 18:
+            break
+        name, suffix, flags = entry[:15], entry[15], struct.unpack(">H", entry[16:18])[0]
+        if suffix == 0x00 and not flags & 0x8000:  # workstation name, not a group
+            text = name.decode("ascii", "replace").strip(" \x00")
+            if text and text.isprintable():
+                return text.lower()
+    return ""
+
+
+def netbios_name(ip: str, port: int = NETBIOS_PORT, timeout: float = NETBIOS_TIMEOUT) -> str:
+    """Ask the host for its NetBIOS name; "" when it does not answer."""
+    tid = os.urandom(2)
+    request = tid + b"\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00" + _NBSTAT_QUESTION
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(timeout)
+            sock.sendto(request, (ip, port))
+            data, _ = sock.recvfrom(1024)
+    except OSError:
+        return ""
+    return parse_node_status(data, tid)
+
+
 def _lookup(ip: str) -> None:
     try:
         name = _short(socket.gethostbyaddr(ip)[0])
@@ -38,6 +86,8 @@ def _lookup(ip: str) -> None:
             name = ""
     except (OSError, UnicodeError):
         name = ""
+    if not name:
+        name = netbios_name(ip)
     with _lock:
         _cache[ip] = (name, time.time())
         _pending.discard(ip)

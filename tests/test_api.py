@@ -552,3 +552,54 @@ def test_refresh_waits_for_a_round_started_after_it(client, poll_thread, monkeyp
     t.join(10)
     # Not just the round that was already running: one that began after the call.
     assert done == [200] and any(s > called_at for s in starts)
+
+
+def test_proxmox_guest_name_fills_a_missing_hostname(client):
+    main._cache_arp.set([{"ip": "10.250.50.64", "mac": "bc:24:11:5a:e8:3a", "fresh": True}])
+    main.CONFIG["sophos"]["snmp_enabled"] = True
+    main._cache_proxmox.set({
+        "bc:24:11:5a:e8:3a": {"name": "dynadash", "vmid": 210, "node": "pve", "type": "lxc"},
+        "aa:aa:aa:aa:aa:01": {"name": "not-used", "vmid": 1, "node": "pve", "type": "qemu"},
+    })
+    by_mac = {c["mac"]: c for c in client.get("/api/clients").json()["clients"]}
+    assert by_mac["bc:24:11:5a:e8:3a"]["hostname"] == "dynadash"
+    assert by_mac["bc:24:11:5a:e8:3a"]["proxmox"]["vmid"] == 210
+    assert by_mac["aa:aa:aa:aa:aa:01"]["hostname"] == "laptop"  # DHCP's name wins
+    assert client.get("/api/clients?q=dynadash").json()["total"] == 1
+
+
+def test_proxmox_token_secret_is_masked_and_kept(client, monkeypatch):
+    main.CONFIG["proxmox"].update(host="10.250.50.10", token_id="gwless@pve!gwless", token_secret="tok-123")
+    monkeypatch.setattr(main, "_save_config", lambda cfg: None)
+    cfg = client.get("/api/config").json()
+    assert cfg["proxmox"]["token_secret"] == main.MASKED_SENTINEL
+    del cfg["locked"]
+    assert client.post("/api/config", json=cfg).status_code == 200
+    assert main.CONFIG["proxmox"]["token_secret"] == "tok-123"
+
+
+def test_poll_reads_proxmox_and_keeps_old_names_on_failure(client, monkeypatch):
+    import backend.proxmox as proxmox
+    names = {"bc:24:11:00:00:01": {"name": "pbs", "vmid": 5, "node": "pve", "type": "qemu"}}
+    monkeypatch.setattr(proxmox, "fetch_guest_names", lambda cfg: names)
+    main.CONFIG["proxmox"]["host"] = "10.250.50.10"
+    main.refresh_proxmox()
+    assert main._get_proxmox_names() == names and main._proxmox_error is None
+
+    def fail(cfg):
+        raise RuntimeError("401")
+    monkeypatch.setattr(proxmox, "fetch_guest_names", fail)
+    main.refresh_proxmox()
+    assert main._get_proxmox_names() == names and main._proxmox_error == "401"
+
+
+def test_proxmox_name_wins_over_ptr_and_skips_the_lookup(client, monkeypatch):
+    main.CONFIG["sophos"]["snmp_enabled"] = True
+    main._cache_arp.set([{"ip": "10.250.50.64", "mac": "BC:24:11:5A:E8:3A", "fresh": True},
+                         {"ip": "10.250.50.93", "mac": "00:15:5d:32:12:03", "fresh": True}])
+    main._cache_proxmox.set({"bc:24:11:5a:e8:3a": {"name": "dynadash", "vmid": 210, "node": "pve", "type": "lxc"}})
+    asked = []
+    monkeypatch.setattr(main.rdns, "names", lambda ips: asked.extend(ips) or {"10.250.50.93": "veeamrepo01"})
+    names = {c["ip"]: c["hostname"] for c in client.get("/api/clients").json()["clients"]}
+    assert names["10.250.50.64"] == "dynadash" and names["10.250.50.93"] == "veeamrepo01"
+    assert asked == ["10.250.50.93"]

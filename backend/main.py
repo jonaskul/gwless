@@ -112,6 +112,7 @@ CONFIG.setdefault("unifi", {
     "host": "", "port": 443, "username": "", "password": "",
     "site": "default", "verify_ssl": False, "poll_interval": 30,
 })
+CONFIG.setdefault("proxmox", {"host": "", "token_id": "", "token_secret": "", "verify_ssl": False})
 CONFIG.setdefault("app", {"port": 8080, "log_level": "info", "oui_update_on_start": True, "secret": ""})
 CONFIG.setdefault("syslog", {"enabled": False, "port": 514, "bind_host": "0.0.0.0"})
 
@@ -169,6 +170,10 @@ def _sophos_cfg_interval() -> int:
     return max(30, int(CONFIG["sophos"].get("poll_interval_config", 300) or 300))
 
 
+# Guest names change seldom: read them every 10 minutes.
+PROXMOX_POLL_SECONDS = 600
+
+
 def _stale_after(interval: int) -> int:
     """UniFi and the Sophos XML API are read by the poll thread, every
     interval; their data counts as stale once a read is overdue (it failed,
@@ -180,7 +185,9 @@ _cache_leases    = TTLCache(ttl=LEASES_TTL_SECONDS)
 _cache_sophos_cfg = TTLCache(ttl=_stale_after(_sophos_cfg_interval()))
 _cache_unifi     = TTLCache(ttl=_stale_after(_unifi_interval()))
 _cache_arp       = TTLCache(ttl=ARP_POLL_SECONDS)
+_cache_proxmox   = TTLCache(ttl=_stale_after(PROXMOX_POLL_SECONDS))
 
+_proxmox_error: Optional[str] = None
 _sophos_error: Optional[str] = None
 _arp_error:    Optional[str] = None
 _arp_failures: int = 0      # failed ARP reads in a row
@@ -209,8 +216,10 @@ def _rebuild_caches() -> None:
     """Recreate caches with updated TTLs after config change."""
     global _cache_leases, _cache_sophos_cfg, _cache_unifi, _cache_arp, _unifi_client
     global _polled_since_reset, _config_gen, _sophos_error, _unifi_error
+    global _cache_proxmox, _proxmox_error
     with _poll_cond:
-        _sophos_error = _unifi_error = None
+        _sophos_error = _unifi_error = _proxmox_error = None
+        _cache_proxmox = TTLCache(ttl=_stale_after(PROXMOX_POLL_SECONDS))
         # A poll round still running with the old settings sees the new
         # generation and throws its result (and its UniFi login) away.
         _config_gen += 1
@@ -315,16 +324,19 @@ def _start_arp_thread() -> None:
 
 def _get_sophos_arp() -> list[dict]:
     """
-    The firewall's ARP table as last read by the ARP thread, with reverse DNS
-    names: how hosts with an address set on themselves are found. Needs SNMP
-    (off: nothing).
+    The firewall's ARP table as last read by the ARP thread, with names: how
+    hosts with an address set on themselves are found. A Proxmox guest is
+    named by Proxmox; the rest by PTR or NetBIOS (rdns). Needs SNMP (off:
+    nothing).
     """
     if not _snmp_enabled():
         return []
     entry = _cache_arp.get()
     entries = entry.data if entry else []
-    names = rdns.names([e["ip"] for e in entries])
-    return [{**e, "hostname": names.get(e["ip"], "")} for e in entries]
+    guests = _get_proxmox_names()
+    names = rdns.names([e["ip"] for e in entries if normalize_mac(e["mac"]) not in guests])
+    return [{**e, "hostname": (guests.get(normalize_mac(e["mac"])) or {}).get("name")
+             or names.get(e["ip"], "")} for e in entries]
 
 
 def refresh_sophos_config() -> None:
@@ -396,11 +408,46 @@ def refresh_unifi() -> None:
                 entry.stale = True
 
 
+def refresh_proxmox() -> None:
+    """Read the Proxmox guests' names by MAC. Poll thread only."""
+    global _proxmox_error
+    with _poll_cond:
+        gen, px_cfg = _config_gen, dict(CONFIG.get("proxmox", {}))
+    if not (px_cfg.get("host") or "").strip():
+        with _poll_cond:
+            if gen == _config_gen:
+                _cache_proxmox.invalidate()
+                _proxmox_error = None
+        return
+    try:
+        from .proxmox import fetch_guest_names
+        data, error = fetch_guest_names(px_cfg), None
+    except Exception as e:
+        data, error = None, str(e)
+        logger.error("Proxmox API error: %s", e)
+    with _poll_cond:
+        if gen != _config_gen:
+            return
+        _proxmox_error = error
+        if error is None:
+            _cache_proxmox.set(data)
+        else:
+            entry = _cache_proxmox.get()
+            if entry:
+                entry.stale = True
+
+
+def _get_proxmox_names() -> dict:
+    """{mac: {name, vmid, node, type}} as last read by the poll thread."""
+    entry = _cache_proxmox.get()
+    return entry.data if entry else {}
+
+
 def _poll_loop(stop: Optional[threading.Event] = None) -> None:
     """Read UniFi and the XML API, each on its interval, or both at once when
     woken (refresh, settings saved, reservation changed). stop: for tests."""
     global _poll_cycles, _poll_started, _polled_since_reset
-    next_unifi = next_sophos = 0.0
+    next_unifi = next_sophos = next_proxmox = 0.0
     while stop is None or not stop.is_set():
         # Wakeup and generation are taken together: a save sets both under
         # the lock, so it either wakes this round (which then reads both
@@ -423,13 +470,19 @@ def _poll_loop(stop: Optional[threading.Event] = None) -> None:
             except Exception:
                 logger.exception("Sophos XML API poll failed")
             next_sophos = time.monotonic() + _sophos_cfg_interval()
+        if forced or now >= next_proxmox:
+            try:
+                refresh_proxmox()
+            except Exception:
+                logger.exception("Proxmox poll failed")
+            next_proxmox = time.monotonic() + PROXMOX_POLL_SECONDS
         with _poll_cond:
             _poll_cycles += 1
             # Only a round run wholly with the current settings counts.
             if round_gen == _config_gen:
                 _polled_since_reset = True
             _poll_cond.notify_all()
-        _poll_wakeup.wait(max(0.0, min(next_unifi, next_sophos) - time.monotonic()))
+        _poll_wakeup.wait(max(0.0, min(next_unifi, next_sophos, next_proxmox) - time.monotonic()))
 
 
 def _start_poll_thread() -> None:
@@ -495,8 +548,14 @@ def _get_merged_clients() -> list[dict]:
     )
 
     custom_names = get_all_custom_names()
+    proxmox_names = _get_proxmox_names()
     for c in merged:
         mac = c.get("mac", "")
+        # A Proxmox guest: its name there when nothing else named it.
+        guest = proxmox_names.get(mac)
+        c["proxmox"] = guest
+        if guest and not c.get("hostname"):
+            c["hostname"] = guest["name"]
         if c.get("unifi") and c["unifi"].get("oui"):
             c["vendor"] = c["unifi"]["oui"]
         else:
@@ -723,6 +782,7 @@ async def get_stats():
         "sophos_error": _sophos_error,
         "unifi_error":  _unifi_error,
         "arp_error":    _arp_error,
+        "proxmox_error": _proxmox_error,
     }
 
 
@@ -768,6 +828,7 @@ async def get_clients(
         "sophos_age_seconds": round(_cache_leases.age_seconds, 1) if _cache_leases.age_seconds is not None else None,
         "unifi_age_seconds":  round(_cache_unifi.age_seconds,  1) if _cache_unifi.age_seconds  is not None else None,
         "arp_error": _arp_error,
+        "proxmox_error": _proxmox_error,
         # Active leases come only from the syslog receiver.
         "syslog_enabled": bool(CONFIG.get("syslog", {}).get("enabled", False)),
     }
@@ -861,6 +922,8 @@ def _masked_config() -> dict:
     for key in _SNMP_SECRETS:
         if cfg.get("sophos", {}).get(key):
             cfg["sophos"][key] = MASKED
+    if cfg.get("proxmox", {}).get("token_secret"):
+        cfg["proxmox"]["token_secret"] = MASKED
     if cfg.get("unifi", {}).get("password"):
         cfg["unifi"]["password"] = MASKED
     if cfg.get("app", {}).get("secret"):
@@ -912,6 +975,14 @@ class UniFiConfig(BaseModel):
     poll_interval: int = 30
 
 
+class ProxmoxConfig(BaseModel):
+    """Names of VMs and containers, by MAC (API token with PVEAuditor)."""
+    host:         str  = ""      # address or https://host:8006
+    token_id:     str  = ""      # user@realm!tokenname
+    token_secret: str  = ""
+    verify_ssl:   bool = False
+
+
 class AppConfig(BaseModel):
     port:               int  = 8080
     log_level:          str  = "info"
@@ -932,6 +1003,7 @@ class ConfigPayload(BaseModel):
     unifi:  UniFiConfig  = UniFiConfig()
     app:    AppConfig    = AppConfig()
     syslog: SyslogConfig = SyslogConfig()
+    proxmox: ProxmoxConfig = ProxmoxConfig()
 
 
 def _validated_mac(v: str) -> str:
@@ -996,6 +1068,7 @@ async def save_config(payload: ConfigPayload, response: Response):
     new_cfg["sophos"]["api_password"] = _keep_if_masked(new_cfg["sophos"]["api_password"], "sophos", "api_password")
     for key in _SNMP_SECRETS:
         new_cfg["sophos"][key] = _keep_if_masked(new_cfg["sophos"][key], "sophos", key)
+    new_cfg["proxmox"]["token_secret"] = _keep_if_masked(new_cfg["proxmox"]["token_secret"], "proxmox", "token_secret")
     new_cfg["unifi"]["password"]      = _keep_if_masked(new_cfg["unifi"]["password"],      "unifi",  "password")
     new_cfg["app"]["secret"]          = _keep_if_masked(new_cfg["app"]["secret"],          "app",    "secret")
 
@@ -1222,6 +1295,14 @@ async def test_sophos_api_stream(body: Optional[SophosConfig] = None):
     return _make_sse_response(lambda log_fn: diagnose_api(cfg, log_fn))
 
 
+@app.post("/api/test/proxmox/stream", dependencies=[Depends(_require_secret)])
+async def test_proxmox_stream(body: Optional[ProxmoxConfig] = None):
+    from .proxmox import diagnose
+    cfg = CONFIG.get("proxmox", {}) if body is None else _fill_saved_secrets(
+        body.model_dump(), "proxmox", ("token_secret",))
+    return _make_sse_response(lambda log_fn: diagnose(dict(cfg), log_fn))
+
+
 @app.post("/api/test/sophos-snmp/stream", dependencies=[Depends(_require_secret)])
 async def test_sophos_snmp_stream(body: Optional[SophosConfig] = None):
     from .snmp_arp import diagnose_snmp
@@ -1293,6 +1374,7 @@ async def test_unifi_stream(body: Optional[UniFiConfig] = None):
 _SECRET_KEYS = [
     ("sophos", "password"), ("sophos", "api_password"), ("unifi", "password"),
     ("sophos", "snmp_auth_password"), ("sophos", "snmp_priv_password"),
+    ("proxmox", "token_secret"),
     ("app", "secret"), ("app", "auth_password_hash"), ("app", "session_key"),
 ]
 # The dashboard login: a restore never changes it, so restoring an old or
