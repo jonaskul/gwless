@@ -152,7 +152,11 @@ def merge_clients(
         if not mac or not ip:
             continue
         if mac in arp_by_mac:
-            continue  # several addresses on one MAC: the first one is used
+            # Several addresses on one MAC: the first one is shown, and the
+            # host is online when any of them answered recently.
+            if entry.get("fresh"):
+                arp_by_mac[mac]["fresh"] = True
+            continue
         arp_by_mac[mac] = {**entry, "mac": mac, "ip": ip}
         if mac in sophos_by_mac:
             continue

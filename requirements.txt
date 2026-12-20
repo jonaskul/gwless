@@ -1,6 +1,8 @@
 fastapi
 uvicorn[standard]
 paramiko
+pysnmp
+cryptography
 requests
 pyyaml
 xmltodict

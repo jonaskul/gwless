@@ -9,6 +9,14 @@ sophos:
   poll_interval_leases: 60      # seconds between SSH lease refresh
   poll_interval_config: 300     # seconds between XML API config refresh
   # ssh_host_key: ""            # Auto-populated on first SSH connect (TOFU). Clear to re-trust a changed key.
+  # Hosts with a fixed IP: the firewall's ARP table over SNMPv3 (read-only)
+  snmp_enabled: false
+  snmp_port: 161
+  snmp_username: ""
+  snmp_auth_protocol: SHA256    # SHA256, SHA512 or MD5
+  snmp_auth_password: ""
+  snmp_priv_protocol: AES       # AES, DES or none
+  snmp_priv_password: ""
 
 unifi:
   host: ""                      # UniFi controller IP or hostname — configure in the web UI

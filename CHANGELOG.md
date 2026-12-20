@@ -1,8 +1,10 @@
-## v0.6.0 — 2026-12-17
+## v0.6.0 — 2026-12-20
 
-- feat: hosts with a fixed IP set on the host itself (no DHCP lease or reservation) are found in the firewall's ARP table, read over SSH every 2 minutes when SSH is on (also when leases come from syslog). They show as lease type *Fixed IP*, named by reverse DNS (PTR); a display name works as for any device.
-- feat: a host that answered the firewall recently (ARP state REACHABLE/DELAY/PROBE, from `ip neigh`) counts as online, so wired hosts UniFi does not see no longer show as "lease only". A STALE entry lists a fixed-IP host without making it online.
-- feat: the ARP table is read in a thread of its own, never while a page waits. An SSH user without the advanced shell is an error in the dashboard (amber alert), not an empty table; after 3 failed reads the last table is no longer shown.
+- feat: hosts with a fixed IP set on the host itself (no DHCP lease or reservation) are found in the firewall's ARP table, read over SNMPv3 every 2 minutes (Settings → Sophos → *Find hosts with a fixed IP*). SNMP on SFOS is read-only, so no admin account or SSH is needed. They show as lease type *Fixed IP*, named by reverse DNS (PTR); a display name works as for any device.
+- feat: a host that answered the firewall recently (IP-MIB neighbour state reachable/delay/probe) counts as online, so wired hosts UniFi does not see no longer show as "lease only". A stale entry lists a fixed-IP host without making it online.
+- feat: the ARP table is read in a thread of its own, never while a page waits. A failed read is an amber alert in the dashboard; after 3 failed reads the last table is no longer shown. *Test SNMP* in Settings says what is wrong (no answer, unknown user, wrong password).
+- feat: the SNMPv3 username and passwords can come from Ansible (`gwless_sophos.snmp_*`, `GWLESS_SOPHOS_SNMP_*`), like the other accounts.
+- deps: pysnmp, cryptography (SNMPv3 encryption).
 
 ## v0.5.0 — 2026-12-13
 

@@ -1,139 +1,167 @@
-"""Tests for reading the firewall's ARP table over SSH."""
+"""Tests for reading the firewall's ARP table over SNMPv3."""
+import shutil
+import socket
+import subprocess
+import time
+
 import pytest
 
-import backend.sophos as sophos
-from backend.sophos import fetch_arp_ssh, parse_arp
+import backend.snmp_arp as snmp_arp
+from backend.snmp_arp import (
+    parse_if_names, parse_ip_net_to_media, parse_ip_net_to_physical,
+)
 
-PROC = """IP address       HW type     Flags       HW address            Mask     Device
-10.250.50.93     0x1         0x2         00:15:5D:32:0A:01     *        Port2.50
-10.250.50.20     0x1         0x0         00:00:00:00:00:00     *        Port2.50
-10.2.91.133      0x1         0x2         fc:3c:d7:07:77:bb     *        Port2.91
-192.168.1.10     0x1         0x6         aa:bb:cc:00:11:22     *        Port1
-84.208.20.1      0x1         0x2         00:11:22:33:44:55     *        Port8
-10.250.50.93     0x1         0x2         00:15:5d:32:0a:01     *        Port2.50
-"""
-NEIGH = """10.250.50.93 dev Port2.50 lladdr 00:15:5d:32:0a:01 REACHABLE
-10.2.91.133 dev Port2.91 lladdr fc:3c:d7:07:77:bb STALE
-192.168.1.10 dev Port1 lladdr aa:bb:cc:00:11:22 router DELAY
-10.250.50.20 dev Port2.50 FAILED
-"""
+MAC_REPO = bytes.fromhex("00155d320a01")
+MAC_PHONE = bytes.fromhex("fc3cd70777bb")
+MAC_ROUTER = bytes.fromhex("aabbcc001122")
+MAC_WAN = bytes.fromhex("001122334455")
+
+IF_NAMES = {3: "Port1", 7: "Port2.50", 8: "Port2.91", 9: "Port8"}
+
+
+def _phys(if_index, ip, mac, state, type_=3, with_length=True):
+    """The columns net-snmp serves for one ipNetToPhysicalTable row."""
+    addr = tuple(int(o) for o in ip.split("."))
+    index = (if_index, 1) + ((4,) if with_length else ()) + addr
+    return [((4,) + index, mac), ((6,) + index, type_), ((7,) + index, state), ((8,) + index, 1)]
+
+
+PHYSICAL = (
+    _phys(7, "10.250.50.93", MAC_REPO, 1)              # reachable
+    + _phys(8, "10.2.91.133", MAC_PHONE, 2)            # stale
+    + _phys(3, "192.168.1.10", MAC_ROUTER, 3)          # delay
+    + _phys(9, "84.208.20.1", MAC_WAN, 1)              # public: the WAN side
+    + _phys(7, "10.250.50.20", b"", 7)                 # incomplete
+    + _phys(7, "10.250.50.21", MAC_PHONE, 1, type_=2)  # invalid
+    # an IPv6 neighbour (address type 2, 16 octets)
+    + [((4, 7, 2, 16) + (0xfe, 0x80) + (0,) * 14, MAC_REPO), ((7, 7, 2, 16) + (0xfe, 0x80) + (0,) * 14, 1)]
+)
 
 
 def test_keeps_complete_private_entries():
-    assert [e["ip"] for e in parse_arp(PROC)] == ["10.250.50.93", "10.2.91.133", "192.168.1.10"]
+    assert [e["ip"] for e in parse_ip_net_to_physical(PHYSICAL, IF_NAMES)] == \
+        ["10.2.91.133", "10.250.50.93", "192.168.1.10"]
 
 
-def test_mac_is_lowercase_and_vlan_comes_from_the_interface():
-    assert parse_arp(PROC, NEIGH)[0] == {"ip": "10.250.50.93", "mac": "00:15:5d:32:0a:01",
-                                         "device": "Port2.50", "vlan": 50, "fresh": True}
-
-
-def test_untagged_interface_has_no_vlan():
-    [entry] = [e for e in parse_arp(PROC) if e["ip"] == "192.168.1.10"]
-    assert entry["vlan"] is None
+def test_mac_vlan_and_state():
+    [repo] = [e for e in parse_ip_net_to_physical(PHYSICAL, IF_NAMES) if e["ip"] == "10.250.50.93"]
+    assert repo == {"ip": "10.250.50.93", "mac": "00:15:5d:32:0a:01",
+                    "device": "Port2.50", "vlan": 50, "fresh": True}
 
 
 def test_only_recent_neighbours_are_fresh():
-    fresh = {e["ip"]: e["fresh"] for e in parse_arp(PROC, NEIGH)}
+    fresh = {e["ip"]: e["fresh"] for e in parse_ip_net_to_physical(PHYSICAL, IF_NAMES)}
     assert fresh == {"10.250.50.93": True, "10.2.91.133": False, "192.168.1.10": True}
 
 
-def test_without_ip_neigh_freshness_is_unknown():
-    assert {e["fresh"] for e in parse_arp(PROC, "sh: ip: not found")} == {None}
+def test_untagged_or_unknown_interface_has_no_vlan():
+    entries = parse_ip_net_to_physical(_phys(3, "192.168.1.10", MAC_ROUTER, 1)
+                                       + _phys(42, "192.168.1.11", MAC_REPO, 1), IF_NAMES)
+    assert [(e["device"], e["vlan"]) for e in entries] == [("Port1", None), ("", None)]
+
+
+def test_index_without_the_address_length_is_read_too():
+    [e] = parse_ip_net_to_physical(_phys(7, "10.250.50.93", MAC_REPO, 1, with_length=False), IF_NAMES)
+    assert e["ip"] == "10.250.50.93"
+
+
+def test_no_state_means_unknown_freshness():
+    rows = [r for r in _phys(7, "10.250.50.93", MAC_REPO, 1) if r[0][0] != 7]
+    assert [e["fresh"] for e in parse_ip_net_to_physical(rows, IF_NAMES)] == [None]
+
+
+def test_the_older_table_has_no_state():
+    rows = [
+        ((1, 7, 10, 250, 50, 93), 7), ((2, 7, 10, 250, 50, 93), MAC_REPO),
+        ((3, 7, 10, 250, 50, 93), bytes([10, 250, 50, 93])), ((4, 7, 10, 250, 50, 93), 3),
+        ((2, 9, 84, 208, 20, 1), MAC_WAN), ((4, 9, 84, 208, 20, 1), 3),
+        ((2, 7, 10, 250, 50, 20), MAC_PHONE), ((4, 7, 10, 250, 50, 20), 2),  # invalid
+    ]
+    assert parse_ip_net_to_media(rows, IF_NAMES) == [
+        {"ip": "10.250.50.93", "mac": "00:15:5d:32:0a:01", "device": "Port2.50", "vlan": 50, "fresh": None}]
+
+
+def test_interface_names():
+    assert parse_if_names([((7,), b"Port2.50"), ((3,), b"Port1"), ((1, 2), b"x"), ((4,), 5)]) == \
+        {7: "Port2.50", 3: "Port1"}
 
 
 def test_garbage_gives_nothing():
-    assert parse_arp("") == []
+    assert parse_ip_net_to_physical([], {}) == []
+    assert parse_ip_net_to_physical([((4, 1), MAC_REPO), ((4, 7, 1, 4, 10, 0, 0), MAC_REPO)], {}) == []
+
+
+@pytest.mark.parametrize("change,message", [
+    ({"snmp_username": ""}, "username"),
+    ({"snmp_auth_password": "short"}, "authentication password"),
+    ({"snmp_priv_password": ""}, "encryption password"),
+    ({"snmp_auth_protocol": "SHA1"}, "authentication algorithm"),
+    ({"host": ""}, "host"),
+])
+def test_settings_are_checked_before_anything_is_sent(change, message):
+    cfg = {"host": "10.250.50.1", "snmp_username": "gwless",
+           "snmp_auth_password": "a" * 12, "snmp_priv_password": "p" * 12, **change}
+    with pytest.raises(ValueError, match=message):
+        snmp_arp.fetch_arp_snmp(cfg)
+
+
+def test_without_encryption_no_encryption_password_is_needed(monkeypatch):
+    cfg = {"snmp_username": "gwless", "snmp_auth_password": "a" * 12,
+           "snmp_priv_protocol": "none", "snmp_priv_password": ""}
+    snmp_arp._user(cfg)  # does not raise
 
 
 # ---------------------------------------------------------------------------
-# The SSH menu walk, with a fake paramiko and a fake clock
+# Against a real net-snmp agent (the agent SFOS runs), when snmpd is installed
 # ---------------------------------------------------------------------------
 
-class FakeClock:
-    def __init__(self):
-        self.now = 0.0
-
-    def time(self):
-        return self.now
-
-    def sleep(self, seconds):
-        self.now += seconds
+AUTH, PRIV = "auth-pass-1234", "priv-pass-1234"
 
 
-class FakeChannel:
-    """Answers like the SFOS console: menu, Device Management menu, shell."""
-
-    def __init__(self, shell=True, answer=None):
-        self.out = ["Main Menu\nSelect Menu Number: "]
-        self.shell = shell
-        self.answer = answer
-        self.sent = []
-
-    def recv_ready(self):
-        return bool(self.out)
-
-    def recv(self, _n):
-        return self.out.pop(0).encode()
-
-    def send(self, data):
-        self.sent.append(data)
-        if data == "5\n":
-            self.out.append("Device Management\nSelect Menu Number: ")
-        elif data == "3\n" and self.shell:
-            self.out.append("XGS107_SFOS 22.0.0 GA# ")
-        elif self.shell and data.endswith('echo __GWLESS_""END__\n'):
-            self.out.append(data)  # the terminal echoes the command
-            self.out.append(self.answer if self.answer is not None else
-                            NEIGH + "__GWLESS_ARP__\n" + PROC + "__GWLESS_END__\nXGS107_SFOS 22.0.0 GA# ")
-
-    def close(self):
-        pass
+@pytest.fixture(scope="module")
+def snmpd(tmp_path_factory):
+    binary = shutil.which("snmpd") or ("/usr/sbin/snmpd" if shutil.os.path.exists("/usr/sbin/snmpd") else None)
+    if not binary:
+        pytest.skip("snmpd is not installed")
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    d = tmp_path_factory.mktemp("snmpd")
+    conf = d / "snmpd.conf"
+    conf.write_text(f"agentAddress udp:127.0.0.1:{port}\n"
+                    f"createUser gwless SHA-256 {AUTH} AES {PRIV}\n"
+                    "rouser gwless priv\n")
+    proc = subprocess.Popen([binary, "-f", "-C", "-c", str(conf), "-Lf", str(d / "log"),
+                             "-p", str(d / "pid"), "-r", "--persistentDir=" + str(d)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    time.sleep(1)
+    if proc.poll() is not None:
+        pytest.skip("snmpd did not start")
+    yield {"host": "127.0.0.1", "snmp_port": port, "snmp_username": "gwless",
+           "snmp_auth_protocol": "SHA256", "snmp_auth_password": AUTH,
+           "snmp_priv_protocol": "AES", "snmp_priv_password": PRIV}
+    proc.terminate()
+    proc.wait(5)
 
 
-class FakeSSHClient:
-    channel = None
-
-    def set_missing_host_key_policy(self, _policy):
-        pass
-
-    def connect(self, *args, **kwargs):
-        pass
-
-    def invoke_shell(self, **kwargs):
-        return FakeSSHClient.channel
-
-    def close(self):
-        pass
+def test_reads_a_real_agent(snmpd):
+    # The container's own neighbours are rarely private, so only check that
+    # the walk works and gives entries of the right shape.
+    for e in snmp_arp.fetch_arp_snmp(snmpd):
+        assert set(e) == {"ip", "mac", "device", "vlan", "fresh"}
 
 
-CONFIG = {"host": "10.250.50.1", "username": "admin", "password": "pw", "ssh_host_key": "ab"}
+def test_wrong_password_says_so(snmpd):
+    with pytest.raises(RuntimeError, match="wrong authentication password"):
+        snmp_arp.fetch_arp_snmp({**snmpd, "snmp_auth_password": "not-the-password"})
 
 
-@pytest.fixture
-def fake_ssh(monkeypatch):
-    clock = FakeClock()
-    monkeypatch.setattr(sophos, "time", clock)
-    monkeypatch.setattr(sophos.paramiko, "SSHClient", FakeSSHClient)
-    return clock
+def test_unknown_user_says_so(snmpd):
+    with pytest.raises(RuntimeError, match="no SNMPv3 user"):
+        snmp_arp.fetch_arp_snmp({**snmpd, "snmp_username": "nobody"})
 
 
-def test_reads_the_table_through_the_menu(fake_ssh):
-    FakeSSHClient.channel = FakeChannel()
-    entries = fetch_arp_ssh(CONFIG)
-    assert [(e["ip"], e["fresh"]) for e in entries] == \
-        [("10.250.50.93", True), ("10.2.91.133", False), ("192.168.1.10", True)]
-    assert FakeSSHClient.channel.sent[:2] == ["5\n", "3\n"]
-
-
-def test_no_advanced_shell_is_an_error_not_an_empty_table(fake_ssh):
-    FakeSSHClient.channel = FakeChannel(shell=False)
-    with pytest.raises(RuntimeError, match="full admin"):
-        fetch_arp_ssh(CONFIG)
-    assert fake_ssh.now < 60  # gave up after the menu timeouts
-
-
-def test_missing_table_is_an_error(fake_ssh):
-    FakeSSHClient.channel = FakeChannel(answer="__GWLESS_ARP__\ncat: can't open\n__GWLESS_END__\n# ")
-    with pytest.raises(RuntimeError, match="ARP table"):
-        fetch_arp_ssh(CONFIG)
+def test_diagnose_reports_success(snmpd):
+    events = []
+    snmp_arp.diagnose_snmp(snmpd, lambda msg, level="info", **kw: events.append((msg, kw)))
+    assert events[-1][1] == {"final": True, "ok": True}

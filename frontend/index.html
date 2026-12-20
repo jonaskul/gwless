@@ -1158,8 +1158,6 @@ tr.data-row.selected { background: rgba(88,166,255,0.07); }
         <div style="background:rgba(210,153,34,0.12);border:1px solid rgba(210,153,34,0.3);border-radius:6px;padding:8px 12px;font-size:12px;color:var(--amber);margin-bottom:10px">
           ⚠ SSH requires a full admin account with access to the advanced shell.
           A read-only API account is sufficient without SSH.
-          With SSH on, the firewall's ARP table is read every 2 minutes (one admin login each
-          time), which also finds hosts with an address set on the host itself (no DHCP lease or reservation).
         </div>
         <div class="settings-row single">
           <div class="settings-field">
@@ -1168,9 +1166,71 @@ tr.data-row.selected { background: rgba(88,166,255,0.07); }
           </div>
         </div>
       </div>
+      <div class="settings-row single">
+        <div class="settings-field">
+          <label>Find hosts with a fixed IP (SNMPv3)</label>
+          <input id="s-snmp-enabled" type="checkbox">
+        </div>
+      </div>
+      <div id="s-snmp-section" style="display:none">
+        <p style="color:var(--text-muted);font-size:12px;margin:0 0 10px">
+          Hosts with an address set on themselves never ask for a DHCP lease. Gwless finds them in the
+          firewall's ARP table, read every 2 minutes over SNMPv3. An SNMPv3 user on SFOS can only read,
+          so no admin account or SSH is needed for this.
+        </p>
+        <div class="settings-row">
+          <div class="settings-field">
+            <label>SNMPv3 username</label>
+            <input id="s-snmp-user" type="text" placeholder="gwless" autocomplete="off">
+          </div>
+          <div class="settings-field">
+            <label>SNMP Port</label>
+            <input id="s-snmp-port" type="number" value="161" min="1" max="65535">
+          </div>
+        </div>
+        <div class="settings-row">
+          <div class="settings-field">
+            <label>Authentication algorithm</label>
+            <select id="s-snmp-authproto">
+              <option value="SHA256">SHA256</option>
+              <option value="SHA512">SHA512</option>
+              <option value="MD5">MD5</option>
+            </select>
+          </div>
+          <div class="settings-field">
+            <label>Authentication password</label>
+            <input id="s-snmp-authpass" type="password" placeholder="••••••••" autocomplete="new-password">
+          </div>
+        </div>
+        <div class="settings-row">
+          <div class="settings-field">
+            <label>Encryption algorithm</label>
+            <select id="s-snmp-privproto">
+              <option value="AES">AES</option>
+              <option value="DES">DES</option>
+              <option value="none">None</option>
+            </select>
+          </div>
+          <div class="settings-field">
+            <label>Encryption password</label>
+            <input id="s-snmp-privpass" type="password" placeholder="••••••••" autocomplete="new-password">
+          </div>
+        </div>
+        <details style="margin-top:4px;margin-bottom:8px">
+          <summary style="cursor:pointer;font-size:12px;color:var(--accent);user-select:none">How to configure Sophos SFOS</summary>
+          <ol style="font-size:12px;color:var(--text-muted);margin:8px 0 0 16px;line-height:1.8">
+            <li><strong>Administration → SNMP</strong>: tick <strong>Enable SNMP agent</strong>, fill in name, location and contact, <strong>Apply</strong></li>
+            <li>Under <strong>SNMPv3</strong>, <strong>Add</strong> a user (letters only, e.g. <code>gwless</code>): tick <strong>Accept queries</strong>, leave <strong>Send traps</strong> off,
+                encryption AES and authentication SHA256, each with its own password of 12 characters or more</li>
+            <li><strong>Administration → Device access</strong>: tick <strong>SNMP</strong> for the zone this container is in (LAN), never for WAN</li>
+            <li>Enter the same username, algorithms and passwords here and press <strong>Test SNMP</strong></li>
+          </ol>
+        </details>
+      </div>
       <div class="settings-test-row">
         <button class="btn-test" onclick="testConnection('sophos-api')">Test API</button>
         <button class="btn-test" id="btn-test-sophos-ssh" onclick="testConnection('sophos-ssh')" style="display:none">Test SSH</button>
+        <button class="btn-test" id="btn-test-sophos-snmp" onclick="testConnection('sophos-snmp')" style="display:none">Test SNMP</button>
         <span id="test-sophos-result" class="test-result"></span>
       </div>
       <div id="log-sophos" class="live-log" hidden></div>
@@ -1744,7 +1804,7 @@ function updateAlerts() {
     items.push(`<div class="alert alert-amber">⚠ UniFi data is ${m}m old — last refresh failed</div>`);
   }
   if (state.arpError) {
-    items.push(`<div class="alert alert-amber">⚠ Could not read the firewall's ARP table over SSH, so hosts with a fixed IP may be missing: ${esc(state.arpError)}</div>`);
+    items.push(`<div class="alert alert-amber">⚠ Could not read the firewall's ARP table over SNMP, so hosts with a fixed IP may be missing: ${esc(state.arpError)}</div>`);
   }
   if (state.sophosMeta.stale && state.unifiMeta.stale) {
     items.push(`<div class="alert alert-red">✗ No live data available — showing cached results</div>`);
@@ -2378,6 +2438,13 @@ function initEvents() {
     document.getElementById('btn-test-sophos-ssh').style.display = show ? '' : 'none';
   });
 
+  // SNMP toggle — show/hide SNMP section and Test SNMP button
+  document.getElementById('s-snmp-enabled').addEventListener('change', function() {
+    const show = this.checked;
+    document.getElementById('s-snmp-section').style.display = show ? '' : 'none';
+    document.getElementById('btn-test-sophos-snmp').style.display = show ? '' : 'none';
+  });
+
   // Popover close button
   document.getElementById('popover-close').addEventListener('click', closePanel);
 
@@ -2607,6 +2674,16 @@ async function openSettings() {
     document.getElementById('s-sshport').value = s.ssh_port ?? 22;
     document.getElementById('s-ssh-section').style.display = sshOn ? '' : 'none';
     document.getElementById('btn-test-sophos-ssh').style.display = sshOn ? '' : 'none';
+    const snmpOn = !!s.snmp_enabled;
+    document.getElementById('s-snmp-enabled').checked    = snmpOn;
+    document.getElementById('s-snmp-user').value         = s.snmp_username || '';
+    document.getElementById('s-snmp-port').value         = s.snmp_port ?? 161;
+    document.getElementById('s-snmp-authproto').value    = s.snmp_auth_protocol || 'SHA256';
+    document.getElementById('s-snmp-authpass').value     = s.snmp_auth_password || '';
+    document.getElementById('s-snmp-privproto').value    = s.snmp_priv_protocol || 'AES';
+    document.getElementById('s-snmp-privpass').value     = s.snmp_priv_password || '';
+    document.getElementById('s-snmp-section').style.display = snmpOn ? '' : 'none';
+    document.getElementById('btn-test-sophos-snmp').style.display = snmpOn ? '' : 'none';
 
     const sl = cfg.syslog || {};
     document.getElementById('sl-enabled').checked   = !!sl.enabled;
@@ -2632,6 +2709,8 @@ async function openSettings() {
     const locked = new Set(cfg.locked || []);
     const lockFields = {
       'sophos.host': 's-host', 'sophos.username': 's-user', 'sophos.password': 's-pass',
+      'sophos.snmp_username': 's-snmp-user', 'sophos.snmp_auth_password': 's-snmp-authpass',
+      'sophos.snmp_priv_password': 's-snmp-privpass',
       'unifi.host': 'u-host', 'unifi.username': 'u-user', 'unifi.password': 'u-pass',
       'app.auth_password': 'a-auth-pass',
     };
@@ -2771,6 +2850,13 @@ function _collectSophosPayload() {
     api_port:           parseInt(document.getElementById('s-apiport').value, 10) || 4444,
     verify_ssl:         document.getElementById('s-ssl').checked,
     ssh_enabled:        document.getElementById('s-ssh-enabled').checked,
+    snmp_enabled:       document.getElementById('s-snmp-enabled').checked,
+    snmp_port:          parseInt(document.getElementById('s-snmp-port').value, 10) || 161,
+    snmp_username:      document.getElementById('s-snmp-user').value.trim(),
+    snmp_auth_protocol: document.getElementById('s-snmp-authproto').value,
+    snmp_auth_password: document.getElementById('s-snmp-authpass').value,
+    snmp_priv_protocol: document.getElementById('s-snmp-privproto').value,
+    snmp_priv_password: document.getElementById('s-snmp-privpass').value,
     poll_interval_leases: 60,
     poll_interval_config: 300,
   };
@@ -2801,8 +2887,7 @@ async function testConnection(target) {
   const btn = event.target;
   btn.disabled = true;
 
-  const body = (target === 'sophos-ssh' || target === 'sophos-api')
-    ? _collectSophosPayload() : _collectUniFiPayload();
+  const body = isSophos ? _collectSophosPayload() : _collectUniFiPayload();
 
   try {
     const resp = await fetch('/api/test/' + target + '/stream', {

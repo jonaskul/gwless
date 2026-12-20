@@ -441,6 +441,13 @@ class TestArpTable:
         assert (rec["ip"], rec["arp"]["ip"], rec["arp"]["interface"]) == \
             ("10.2.10.5", "10.2.10.5", "Port2.10")
 
+    def test_one_fresh_address_on_a_mac_makes_it_online(self):
+        [rec] = self._merge(arp=[
+            {"ip": "10.2.10.5", "mac": "aa:aa:aa:aa:aa:04", "fresh": False},
+            {"ip": "10.250.50.5", "mac": "aa:aa:aa:aa:aa:04", "fresh": True},
+        ])
+        assert rec["ip"] == "10.2.10.5" and rec["online"] is True
+
     def test_arp_host_seen_by_unifi_is_matched(self):
         [rec] = self._merge(
             arp=[{"ip": "10.2.10.9", "mac": "aa:aa:aa:aa:aa:02"}],
