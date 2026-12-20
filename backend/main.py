@@ -634,6 +634,8 @@ async def get_clients(
         "sophos_age_seconds": round(_cache_leases.age_seconds, 1) if _cache_leases.age_seconds is not None else None,
         "unifi_age_seconds":  round(_cache_unifi.age_seconds,  1) if _cache_unifi.age_seconds  is not None else None,
         "arp_error": _arp_error,
+        # Active leases come only from the syslog receiver.
+        "syslog_enabled": bool(CONFIG.get("syslog", {}).get("enabled", False)),
     }
 
 

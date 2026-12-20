@@ -1520,6 +1520,7 @@ async function fetchClients() {
       age: data.unifi_age_seconds,
     };
     state.arpError = data.arp_error || null;
+    state.syslogOff = data.syslog_enabled === false;
 
     applyFilters();
     updateStats();
@@ -1779,6 +1780,9 @@ function updateAlerts() {
   const alerts = document.getElementById('alerts');
   const items = [];
 
+  if (state.syslogOff) {
+    items.push(`<div class="alert alert-amber">⚠ The syslog receiver is off, so active DHCP leases are not shown (only reservations and fixed-IP hosts). Turn it on under ⚙ Settings → Sophos.</div>`);
+  }
   if (state.sophosMeta.stale && state.sophosMeta.age != null) {
     const m = Math.round(state.sophosMeta.age / 60);
     items.push(`<div class="alert alert-amber">⚠ Sophos data is ${m}m old — last refresh failed</div>`);

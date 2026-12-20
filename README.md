@@ -399,7 +399,7 @@ sudo systemctl enable --now gwless
 
 | Layer | Technology |
 |-------|-----------|
-| Backend | Python 3 · FastAPI · uvicorn · paramiko · requests · xmltodict · SQLite |
+| Backend | Python 3 · FastAPI · uvicorn · pysnmp · requests · xmltodict · SQLite |
 | Frontend | Single-file HTML — vanilla JS, no build step |
 | Fonts | Inter + JetBrains Mono |
 | Container | Debian 13 LXC on Proxmox VE |

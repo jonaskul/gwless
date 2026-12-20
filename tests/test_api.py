@@ -344,3 +344,10 @@ def test_snmp_passwords_come_from_the_environment(monkeypatch):
     assert cfg["sophos"]["snmp_auth_password"] == "from-ansible-123"
     assert "snmp_auth_password" not in env_config.for_disk(cfg)["sophos"]
     assert "sophos.snmp_auth_password" in env_config.locked_names()
+
+
+def test_clients_say_whether_leases_can_come_in(client):
+    main.CONFIG["syslog"]["enabled"] = False
+    assert client.get("/api/clients").json()["syslog_enabled"] is False
+    main.CONFIG["syslog"]["enabled"] = True
+    assert client.get("/api/clients").json()["syslog_enabled"] is True
