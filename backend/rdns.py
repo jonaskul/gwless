@@ -71,8 +71,10 @@ def netbios_name(ip: str, port: int = NETBIOS_PORT, timeout: float = NETBIOS_TIM
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
             sock.settimeout(timeout)
-            sock.sendto(request, (ip, port))
-            data, _ = sock.recvfrom(1024)
+            # Connected: the kernel drops replies from any other address.
+            sock.connect((ip, port))
+            sock.send(request)
+            data = sock.recv(1024)
     except OSError:
         return ""
     return parse_node_status(data, tid)

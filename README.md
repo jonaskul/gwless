@@ -96,7 +96,7 @@ The role can give gwless its login password and its Sophos and UniFi accounts, f
 | `gwless_sophos.host` / `.username` / `.password` | `GWLESS_SOPHOS_HOST` / `_USERNAME` / `_PASSWORD` | The Sophos XGS (XML API) |
 | `gwless_sophos.snmp_username` / `.snmp_auth_password` / `.snmp_priv_password` | `GWLESS_SOPHOS_SNMP_USERNAME` / `_SNMP_AUTH_PASSWORD` / `_SNMP_PRIV_PASSWORD` | The SNMPv3 user that reads the ARP table (turn it on and pick the algorithms on the page) |
 | `gwless_unifi.host` / `.username` / `.password` | `GWLESS_UNIFI_HOST` / `_USERNAME` / `_PASSWORD` | The UniFi controller |
-| `gwless_proxmox.host` / `.token_id` / `.token_secret` | `GWLESS_PROXMOX_HOST` / `_TOKEN_ID` / `_TOKEN_SECRET` | Proxmox VE, for guest names (API token with PVEAuditor) |
+| `gwless_proxmox.host` / `.token_id` / `.token_secret` | `GWLESS_PROXMOX_HOST` / `_TOKEN_ID` / `_TOKEN_SECRET` | Proxmox VE, for guest names (API token with VM.Audit on /vms) |
 
 A value given this way wins over what the page saved. The page shows the field locked. A Sophos or UniFi value is never written to `config.yaml` or put in a backup; the login password is kept there only as its scrypt hash, as a password set on the page is. With the Sophos password given, the older `sophos.api_password` is emptied, so the XML API uses the same password. To change a value, change it where it comes from and run the role again. A value left empty is set on the page: if it was given before, the field is then empty until it is filled in again there, while the login keeps the last password given. `GWLESS_PASSWORD` must be at least 8 characters, or gwless does not start. With `gwless_password` set, `reset-password.sh` refuses and points there instead.
 
@@ -216,15 +216,16 @@ On the Sophos (SFOS 22):
 
 ### Guest names from Proxmox
 
-Many fixed-IP hosts are Proxmox VMs and containers. With Settings → Proxmox filled in, gwless reads every guest's name and MAC addresses every 10 minutes and uses the name where DHCP gave none; the detail panel shows the guest's ID and node. The token only needs to read. On the Proxmox host:
+Many fixed-IP hosts are Proxmox VMs and containers. With Settings → Proxmox filled in, gwless reads every guest's name and MAC addresses every 10 minutes and uses the name where DHCP gave none; the detail panel shows the guest's ID and node. The token only needs VM.Audit on `/vms` (a role of its own; PVEAuditor would also let it read nodes, storage and users). Without privilege separation the token has exactly the user's rights. On the Proxmox host:
 
 ```bash
+pveum role add GwlessAudit --privs VM.Audit
 pveum user add gwless@pve --comment "gwless: guest names"
-pveum acl modify / --users gwless@pve --roles PVEAuditor
+pveum acl modify /vms --users gwless@pve --roles GwlessAudit
 pveum user token add gwless@pve gwless --privsep 0   # prints the secret once
 ```
 
-Then enter the host (`10.250.50.10` or `https://pve:8006`), the token ID `gwless@pve!gwless` and the secret, and press **Test Proxmox**.
+Then enter the host (`10.250.50.10` or `https://pve:8006`; plain http is refused, since the token would go in the clear), the token ID `gwless@pve!gwless` and the secret, and press **Test Proxmox**.
 
 ---
 

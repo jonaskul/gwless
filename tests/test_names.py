@@ -18,19 +18,29 @@ def test_macs_from_qemu_and_lxc_net_lines():
         "net0": "virtio=BC:24:11:4C:F9:6D,bridge=vmbr0,firewall=1",
         "net1": "name=eth1,bridge=vmbr1,hwaddr=BC:24:11:5A:E8:3A,ip=dhcp,type=veth",
         "net2": "e1000=bc:24:11:00:00:01,bridge=vmbr0",
+        "net3": "e1000-82540em=BC:24:11:00:00:02,bridge=vmbr0",
+        "net4": "ne2k_pci=BC:24:11:00:00:03,bridge=vmbr0",
         "netx": "virtio=BC:24:11:FF:FF:FF",
         "name": "dynadash",
     }
-    assert proxmox.macs_in_config(cfg) == ["bc:24:11:4c:f9:6d", "bc:24:11:5a:e8:3a", "bc:24:11:00:00:01"]
+    assert proxmox.macs_in_config(cfg) == ["bc:24:11:4c:f9:6d", "bc:24:11:5a:e8:3a", "bc:24:11:00:00:01",
+                                           "bc:24:11:00:00:02", "bc:24:11:00:00:03"]
 
 
 @pytest.mark.parametrize("host,url", [
     ("10.250.50.10", "https://10.250.50.10:8006"),
     ("https://pve.lab:8443/", "https://pve.lab:8443"),
     ("pve.lab", "https://pve.lab:8006"),
+    ("fd00::10", "https://[fd00::10]:8006"),
+    ("[fd00::10]:8443", "https://[fd00::10]:8443"),
 ])
 def test_base_url(host, url):
     assert proxmox._base_url(host) == url
+
+
+def test_plain_http_is_refused():
+    with pytest.raises(ValueError, match="https"):
+        proxmox._base_url("http://10.250.50.10:8006")
 
 
 class FakeResponse:
@@ -77,11 +87,24 @@ def test_guest_names_by_mac(monkeypatch):
     assert not any("9000" in url for url, _, _ in seen)  # templates are skipped
 
 
-@pytest.mark.parametrize("status,message", [(401, "refused the API token"), (403, "PVEAuditor")])
-def test_token_errors_say_what_to_fix(monkeypatch, status, message):
+@pytest.mark.parametrize("status,error,message", [(401, RuntimeError, "refused the API token"),
+                                                  (403, PermissionError, "VM.Audit on /vms")])
+def test_token_errors_say_what_to_fix(monkeypatch, status, error, message):
     _fake_api(monkeypatch, {"/cluster/resources?type=vm": FakeResponse(status)}, [])
-    with pytest.raises(RuntimeError, match=message):
+    with pytest.raises(error, match=message):
         proxmox.fetch_guest_names(CFG)
+
+
+def test_a_guest_the_token_may_not_read_is_only_skipped(monkeypatch):
+    _fake_api(monkeypatch, {
+        "/cluster/resources?type=vm": FakeResponse(200, [
+            {"vmid": 210, "node": "pve", "type": "lxc", "name": "dynadash"},
+            {"vmid": 666, "node": "pve", "type": "qemu", "name": "secret"},
+        ]),
+        "/nodes/pve/lxc/210/config": FakeResponse(200, {"net0": "name=eth0,hwaddr=BC:24:11:5A:E8:3A"}),
+        "/nodes/pve/qemu/666/config": FakeResponse(403),
+    }, [])
+    assert list(proxmox.fetch_guest_names(CFG)) == ["bc:24:11:5a:e8:3a"]
 
 
 @pytest.mark.parametrize("change", [{"host": ""}, {"token_id": "gwless@pve"}, {"token_secret": ""}])
@@ -130,6 +153,24 @@ def test_netbios_query_against_a_fake_host():
     server.close()
     # the request asks for "*" with type NBSTAT
     assert got[0].endswith(b"\x20CK" + b"AA" * 15 + b"\x00\x00\x21\x00\x01")
+
+
+def test_a_netbios_answer_from_another_address_is_ignored():
+    server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    server.bind(("127.0.0.1", 0))
+    other = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    other.bind(("127.0.0.1", 0))
+
+    def answer():
+        data, addr = server.recvfrom(1024)
+        other.sendto(_node_status_reply(data[:2], [("EVIL", 0x00, 0x0400)]), addr)
+
+    t = threading.Thread(target=answer, daemon=True)
+    t.start()
+    assert rdns.netbios_name("127.0.0.1", port=server.getsockname()[1], timeout=0.5) == ""
+    t.join(2)
+    server.close()
+    other.close()
 
 
 def test_no_netbios_answer_is_no_name():

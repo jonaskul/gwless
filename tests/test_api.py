@@ -6,6 +6,8 @@ a real config.yaml or history.db.
 """
 import copy
 import tempfile
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -603,3 +605,57 @@ def test_proxmox_name_wins_over_ptr_and_skips_the_lookup(client, monkeypatch):
     names = {c["ip"]: c["hostname"] for c in client.get("/api/clients").json()["clients"]}
     assert names["10.250.50.64"] == "dynadash" and names["10.250.50.93"] == "veeamrepo01"
     assert asked == ["10.250.50.93"]
+
+
+def test_a_proxmox_read_overtaken_by_a_save_is_thrown_away(client, monkeypatch):
+    import backend.proxmox as proxmox
+    main.CONFIG["proxmox"]["host"] = "10.250.50.10"
+
+    def slow_read(cfg):
+        main._rebuild_caches()  # settings saved while the read runs
+        return {"bc:24:11:00:00:01": {"name": "old", "vmid": 1, "node": "pve", "type": "lxc"}}
+
+    monkeypatch.setattr(proxmox, "fetch_guest_names", slow_read)
+    main.refresh_proxmox()
+    assert main._get_proxmox_names() == {}
+
+
+def test_proxmox_is_not_read_in_the_poll_round(client, poll_thread, monkeypatch):
+    calls, _ = poll_thread
+    monkeypatch.setattr(main, "refresh_proxmox", lambda: calls.append(("proxmox", None)))
+    assert client.get("/api/refresh").status_code == 200
+    assert ("proxmox", None) not in calls
+
+
+def test_the_proxmox_thread_reads_again_when_woken(monkeypatch):
+    reads = []
+    monkeypatch.setattr(main, "refresh_proxmox", lambda: reads.append(1))
+    stop = threading.Event()
+    t = threading.Thread(target=main._proxmox_loop, args=(stop,), daemon=True)
+    t.start()
+    deadline = time.monotonic() + 5
+    while not reads and time.monotonic() < deadline:
+        time.sleep(0.01)
+    main._rebuild_caches()  # a settings save wakes it
+    while len(reads) < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    stop.set()
+    main._proxmox_wakeup.set()
+    t.join(5)
+    assert len(reads) >= 2 and not t.is_alive()
+
+
+def test_proxmox_test_never_sends_the_saved_secret_to_another_host(client):
+    main.CONFIG["proxmox"].update(host="10.250.50.10", token_id="gwless@pve!gwless", token_secret="tok-123")
+    r = client.post("/api/test/proxmox/stream", json={
+        "host": "evil.example", "token_id": "gwless@pve!gwless", "token_secret": main.MASKED_SENTINEL})
+    assert r.status_code == 400
+
+
+def test_proxmox_token_comes_from_the_environment(monkeypatch):
+    import backend.env_config as env_config
+    monkeypatch.setenv("GWLESS_PROXMOX_TOKEN_SECRET", "from-ansible")
+    cfg = env_config.apply({"proxmox": {"token_secret": "old"}})
+    assert cfg["proxmox"]["token_secret"] == "from-ansible"
+    assert "token_secret" not in env_config.for_disk(cfg).get("proxmox", {})
+    assert "proxmox.token_secret" in env_config.locked_names()

@@ -1,6 +1,6 @@
 ## v0.7.0 — 2026-12-20
 
-- feat: names for hosts with a fixed IP. Proxmox VMs and containers are named by Proxmox (Settings → Proxmox: an API token with role PVEAuditor; guests and their MACs are read every 10 minutes, in the background), and the detail panel shows the guest's ID and node. Other hosts without a PTR record are asked for their NetBIOS name (UDP 137, like `nbtstat -A`), which Windows hosts give. A DHCP hostname still wins.
+- feat: names for hosts with a fixed IP. Proxmox VMs and containers are named by Proxmox (Settings → Proxmox: an API token with only VM.Audit on /vms, https only; guests and their MACs are read every 10 minutes in a thread of their own, so a Proxmox host that is down never slows the other sources), and the detail panel shows the guest's ID and node. Other hosts without a PTR record are asked for their NetBIOS name (UDP 137, like `nbtstat -A`), which Windows hosts give. A DHCP hostname still wins.
 - feat: `GWLESS_PROXMOX_HOST` / `_TOKEN_ID` / `_TOKEN_SECRET` (role: `gwless_proxmox`) lock the Proxmox settings like the other accounts.
 
 ## v0.6.2 — 2026-12-20

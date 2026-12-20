@@ -1311,12 +1311,12 @@ tr.data-row.selected { background: rgba(88,166,255,0.07); }
       <p style="color:var(--text-muted);font-size:12px;margin:0 0 10px">
         Optional. Gwless reads the names of the VMs and containers and their MAC addresses every 10 minutes,
         and shows a guest's name where DHCP gave none (for example a guest with a fixed IP).
-        The API token only needs to read: role <strong>PVEAuditor</strong> on <code>/</code>.
+        The API token only needs to read the guests: <strong>VM.Audit</strong> on <code>/vms</code>, nothing else.
       </p>
       <div class="settings-row">
         <div class="settings-field">
           <label>Host / URL</label>
-          <input id="p-host" type="text" placeholder="10.250.50.10 or https://pve:8006" autocomplete="off">
+          <input id="p-host" type="text" placeholder="10.250.50.10 or https://pve:8006 (https only)" autocomplete="off">
         </div>
         <div class="settings-field">
           <label>Verify SSL</label>
@@ -1335,10 +1335,11 @@ tr.data-row.selected { background: rgba(88,166,255,0.07); }
       </div>
       <details style="margin-top:4px;margin-bottom:8px">
         <summary style="cursor:pointer;font-size:12px;color:var(--accent);user-select:none">How to make the token</summary>
-        <pre style="font-size:11px;color:var(--text-muted);margin:8px 0 0;white-space:pre-wrap">pveum user add gwless@pve --comment "gwless: guest names"
-pveum acl modify / --users gwless@pve --roles PVEAuditor
+        <pre style="font-size:11px;color:var(--text-muted);margin:8px 0 0;white-space:pre-wrap">pveum role add GwlessAudit --privs VM.Audit
+pveum user add gwless@pve --comment "gwless: guest names"
+pveum acl modify /vms --users gwless@pve --roles GwlessAudit
 pveum user token add gwless@pve gwless --privsep 0</pre>
-        <p style="font-size:12px;color:var(--text-muted);margin:6px 0 0">Run on the Proxmox host. The last command prints the secret once.</p>
+        <p style="font-size:12px;color:var(--text-muted);margin:6px 0 0">Run on the Proxmox host. The last command prints the secret once. Without privilege separation the token has exactly the user's rights, which is the one role on <code>/vms</code>.</p>
       </details>
       <div class="settings-test-row">
         <button class="btn-test" onclick="testConnection('proxmox')">Test Proxmox</button>

@@ -3,12 +3,13 @@ Names of Proxmox VMs and containers, by MAC address.
 
 A guest with its address set on itself has no DHCP hostname, and often no
 PTR record either; Proxmox knows its name and its MACs. gwless reads them
-with an API token that only needs to read (role PVEAuditor): the guest list
+with an API token that only needs VM.Audit on /vms: the guest list
 (/cluster/resources) and each guest's config for its net* lines.
 """
 from __future__ import annotations
 
 import logging
+import ipaddress
 import re
 from typing import Callable, Optional
 
@@ -23,16 +24,29 @@ TIMEOUT_SECONDS = 10
 
 # qemu: net0: virtio=BC:24:11:4C:F9:6D,bridge=vmbr0,firewall=1
 # lxc:  net0: name=eth0,bridge=vmbr0,hwaddr=BC:24:11:5A:E8:3A,ip=dhcp,type=veth
-_MAC_RE = re.compile(r"(?:^|,)(?:[a-z0-9]+|hwaddr)=([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})(?:,|$)")
+#       net1: e1000-82540em=BC:24:11:00:00:01,…   net2: ne2k_pci=…
+_MAC_RE = re.compile(r"(?:^|,)(?:[a-z0-9_-]+|hwaddr)=([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})(?:,|$)")
+
+PERMISSION_HINT = "give it VM.Audit on /vms (role GwlessAudit, see Settings → Proxmox)"
 
 
 def _base_url(host: str) -> str:
+    """https://host:8006 from an address, host name or URL. Plain http is
+    refused: the token would go over the network in the clear."""
     host = host.strip().rstrip("/")
-    if not host.startswith("http"):
-        host = f"https://{host}"
-    if not re.search(r":\d+$", host.split("//", 1)[1]):
-        host += ":8006"
-    return host
+    scheme, sep, rest = host.partition("://")
+    if not sep:
+        scheme, rest = "https", host
+    if scheme.lower() != "https":
+        raise ValueError("Use https:// for Proxmox: the API token must not be sent unencrypted")
+    try:
+        # A bare IPv6 address: its last group is not a port.
+        rest = f"[{ipaddress.IPv6Address(rest)}]"
+    except ValueError:
+        pass
+    if not re.search(r"\]:\d+$|^[^:\[\]]+:\d+$", rest):  # [v6]:port or name:port
+        rest += ":8006"
+    return f"https://{rest}"
 
 
 def macs_in_config(config: dict) -> list[str]:
@@ -69,8 +83,7 @@ def fetch_guest_names(config: dict, log: Optional[Callable[[str], None]] = None)
         if resp.status_code == 401:
             raise RuntimeError("Proxmox refused the API token (401): check its ID and secret")
         if resp.status_code == 403:
-            raise RuntimeError("The API token may not read this (403): give it the role "
-                               "PVEAuditor on /")
+            raise PermissionError(f"The API token may not read {path} (403): {PERMISSION_HINT}")
         resp.raise_for_status()
         return resp.json().get("data")
 
@@ -83,7 +96,9 @@ def fetch_guest_names(config: dict, log: Optional[Callable[[str], None]] = None)
         node, vmid, kind = g.get("node"), g.get("vmid"), g.get("type")
         try:
             cfg = get(f"/nodes/{node}/{kind}/{vmid}/config") or {}
-        except requests.RequestException as e:
+        except (requests.RequestException, PermissionError, ValueError) as e:
+            # One guest the token may not read (or a bad answer) costs only
+            # that guest's names, not the whole list.
             logger.warning("Proxmox: no config for %s %s: %s", kind, vmid, e)
             continue
         name = g.get("name") or cfg.get("name") or cfg.get("hostname") or str(vmid)
@@ -95,8 +110,8 @@ def fetch_guest_names(config: dict, log: Optional[Callable[[str], None]] = None)
 
 def diagnose(config: dict, log_fn: Callable[..., None]) -> None:
     """The settings page's "Test Proxmox"."""
-    log_fn(f"Proxmox API at {_base_url(config.get('host') or '?')} as {config.get('token_id') or '?'}")
     try:
+        log_fn(f"Proxmox API at {_base_url(config.get('host') or '?')} as {config.get('token_id') or '?'}")
         names = fetch_guest_names(config, lambda m: log_fn(m, "info"))
     except Exception as e:
         log_fn(str(e), "err", final=True, ok=False)

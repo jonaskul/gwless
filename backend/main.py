@@ -188,6 +188,8 @@ _cache_arp       = TTLCache(ttl=ARP_POLL_SECONDS)
 _cache_proxmox   = TTLCache(ttl=_stale_after(PROXMOX_POLL_SECONDS))
 
 _proxmox_error: Optional[str] = None
+_proxmox_wakeup = threading.Event()  # set: read the Proxmox guests now
+_proxmox_thread: Optional[threading.Thread] = None
 _sophos_error: Optional[str] = None
 _arp_error:    Optional[str] = None
 _arp_failures: int = 0      # failed ARP reads in a row
@@ -230,6 +232,7 @@ def _rebuild_caches() -> None:
         _unifi_client    = None  # force re-auth on next fetch
         _polled_since_reset = False
         _poll_wakeup.set()  # under the lock: the loop takes wakeup and generation together
+        _proxmox_wakeup.set()
 
 
 def _start_syslog_if_enabled() -> None:
@@ -447,7 +450,7 @@ def _poll_loop(stop: Optional[threading.Event] = None) -> None:
     """Read UniFi and the XML API, each on its interval, or both at once when
     woken (refresh, settings saved, reservation changed). stop: for tests."""
     global _poll_cycles, _poll_started, _polled_since_reset
-    next_unifi = next_sophos = next_proxmox = 0.0
+    next_unifi = next_sophos = 0.0
     while stop is None or not stop.is_set():
         # Wakeup and generation are taken together: a save sets both under
         # the lock, so it either wakes this round (which then reads both
@@ -470,19 +473,35 @@ def _poll_loop(stop: Optional[threading.Event] = None) -> None:
             except Exception:
                 logger.exception("Sophos XML API poll failed")
             next_sophos = time.monotonic() + _sophos_cfg_interval()
-        if forced or now >= next_proxmox:
-            try:
-                refresh_proxmox()
-            except Exception:
-                logger.exception("Proxmox poll failed")
-            next_proxmox = time.monotonic() + PROXMOX_POLL_SECONDS
         with _poll_cond:
             _poll_cycles += 1
             # Only a round run wholly with the current settings counts.
             if round_gen == _config_gen:
                 _polled_since_reset = True
             _poll_cond.notify_all()
-        _poll_wakeup.wait(max(0.0, min(next_unifi, next_sophos, next_proxmox) - time.monotonic()))
+        _poll_wakeup.wait(max(0.0, min(next_unifi, next_sophos) - time.monotonic()))
+
+
+def _proxmox_loop(stop: Optional[threading.Event] = None) -> None:
+    """Read the Proxmox guest names every PROXMOX_POLL_SECONDS, or now when
+    woken. Its own thread: a Proxmox host that is down (10 s timeout) never
+    holds up the UniFi and XML API round that pages wait for."""
+    while stop is None or not stop.is_set():
+        # Cleared before the read: a save during it wakes the next one at once.
+        _proxmox_wakeup.clear()
+        try:
+            refresh_proxmox()
+        except Exception:  # never let the thread die
+            logger.exception("Proxmox poll failed")
+        _proxmox_wakeup.wait(PROXMOX_POLL_SECONDS)
+
+
+def _start_proxmox_thread() -> None:
+    global _proxmox_thread
+    if _proxmox_thread is not None and _proxmox_thread.is_alive():
+        return
+    _proxmox_thread = threading.Thread(target=_proxmox_loop, name="proxmox-poll", daemon=True)
+    _proxmox_thread.start()
 
 
 def _start_poll_thread() -> None:
@@ -735,6 +754,7 @@ async def on_startup():
         _read_version(), sophos_host, unifi_host,
     )
     _start_poll_thread()
+    _start_proxmox_thread()
     _start_arp_thread()
     if CONFIG.get("app", {}).get("oui_update_on_start", True):
         ensure_oui_db()
@@ -872,6 +892,7 @@ async def force_refresh():
     """Read UniFi and the Sophos XML API again now, and answer once done
     (at most 20 s), so the page's next load shows fresh data."""
     _arp_wakeup.set()
+    _proxmox_wakeup.set()  # not waited for: guest names change seldom
     if _poll_thread is not None and _poll_thread.is_alive():
         await asyncio.to_thread(_wait_for_poll_round, 20)
     return {"status": "refreshed"}
@@ -976,7 +997,7 @@ class UniFiConfig(BaseModel):
 
 
 class ProxmoxConfig(BaseModel):
-    """Names of VMs and containers, by MAC (API token with PVEAuditor)."""
+    """Names of VMs and containers, by MAC (API token with VM.Audit on /vms)."""
     host:         str  = ""      # address or https://host:8006
     token_id:     str  = ""      # user@realm!tokenname
     token_secret: str  = ""
