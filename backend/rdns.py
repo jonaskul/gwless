@@ -21,7 +21,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 logger = logging.getLogger(__name__)
 
-TTL_SECONDS = 3600  # names (and "no name") are looked up again after an hour
+TTL_SECONDS = 3600          # a name is looked up again after an hour
+MISS_TTL_SECONDS = 600      # "no name" after 10 minutes, so a new PTR shows up soon
 NETBIOS_PORT = 137
 NETBIOS_TIMEOUT = 1.0
 
@@ -104,7 +105,8 @@ def names(ips: list[str]) -> dict[str, str]:
             hit = _cache.get(ip)
             if hit:
                 out[ip] = hit[0]
-            if (hit is None or now - hit[1] > TTL_SECONDS) and ip not in _pending:
+            ttl = TTL_SECONDS if hit and hit[0] else MISS_TTL_SECONDS
+            if (hit is None or now - hit[1] > ttl) and ip not in _pending:
                 _pending.add(ip)
                 _executor.submit(_lookup, ip)
     return out
