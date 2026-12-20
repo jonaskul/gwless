@@ -1,3 +1,9 @@
+## v0.6.1 — 2026-12-20
+
+- feat: the dashboard warns when the syslog receiver is off, since active DHCP leases now come only from syslog (`syslog_enabled` in `/api/clients`).
+- fix: the page no longer hangs for seconds when it is opened. UniFi and the Sophos XML API are now read by a background thread (every `unifi.poll_interval` and `sophos.poll_interval_config` seconds), and a page only reads what it last got. Before, a page load after the cache had expired logged in to UniFi and called the XML API itself, and every other request waited meanwhile. Only the first load after a start or a settings save waits for the first read (without holding up other requests). *Refresh* reads both again and answers once done. Data counts as stale once a read is overdue (two intervals), not as soon as one has passed.
+- docs: README tech stack lists pysnmp instead of paramiko.
+
 ## v0.6.0 — 2026-12-20
 
 - feat: hosts with a fixed IP set on the host itself (no DHCP lease or reservation) are found in the firewall's ARP table, read over SNMPv3 every 2 minutes (Settings → Sophos → *Find hosts with a fixed IP*). SNMP on SFOS is read-only, so no admin account or SSH is needed. They show as lease type *Fixed IP*, named by reverse DNS (PTR); a display name works as for any device.
