@@ -1,4 +1,6 @@
 """Tests for reading the firewall's ARP table over SNMPv3."""
+import ipaddress
+import os
 import shutil
 import socket
 import subprocess
@@ -120,8 +122,10 @@ AUTH, PRIV = "auth-pass-1234", "priv-pass-1234"
 
 @pytest.fixture(scope="module")
 def snmpd(tmp_path_factory):
-    binary = shutil.which("snmpd") or ("/usr/sbin/snmpd" if shutil.os.path.exists("/usr/sbin/snmpd") else None)
+    binary = shutil.which("snmpd") or ("/usr/sbin/snmpd" if os.path.exists("/usr/sbin/snmpd") else None)
     if not binary:
+        if os.environ.get("GWLESS_REQUIRE_SNMPD"):
+            pytest.fail("snmpd is not installed")
         pytest.skip("snmpd is not installed")
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -136,7 +140,7 @@ def snmpd(tmp_path_factory):
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     time.sleep(1)
     if proc.poll() is not None:
-        pytest.skip("snmpd did not start")
+        pytest.fail("snmpd did not start")
     yield {"host": "127.0.0.1", "snmp_port": port, "snmp_username": "gwless",
            "snmp_auth_protocol": "SHA256", "snmp_auth_password": AUTH,
            "snmp_priv_protocol": "AES", "snmp_priv_password": PRIV}
@@ -144,11 +148,15 @@ def snmpd(tmp_path_factory):
     proc.wait(5)
 
 
-def test_reads_a_real_agent(snmpd):
-    # The container's own neighbours are rarely private, so only check that
-    # the walk works and gives entries of the right shape.
-    for e in snmp_arp.fetch_arp_snmp(snmpd):
+def test_reads_a_real_agent(snmpd, monkeypatch):
+    # The machine's own neighbours (its gateway at least, which the test run
+    # has just talked to) need not be private, so any address counts here.
+    monkeypatch.setattr(snmp_arp, "_RFC1918", (ipaddress.IPv4Network("0.0.0.0/0"),))
+    entries = snmp_arp.fetch_arp_snmp(snmpd)
+    assert entries, "the agent gave no neighbours"
+    for e in entries:
         assert set(e) == {"ip", "mac", "device", "vlan", "fresh"}
+        assert len(e["mac"]) == 17 and e["device"]
 
 
 def test_wrong_password_says_so(snmpd):
@@ -165,3 +173,14 @@ def test_diagnose_reports_success(snmpd):
     events = []
     snmp_arp.diagnose_snmp(snmpd, lambda msg, level="info", **kw: events.append((msg, kw)))
     assert events[-1][1] == {"final": True, "ok": True}
+
+
+@pytest.mark.parametrize("change,warning", [
+    ({"snmp_auth_protocol": "MD5"}, "MD5"),
+    ({"snmp_priv_protocol": "DES"}, "DES"),
+    ({"snmp_priv_protocol": "none"}, "clear text"),
+])
+def test_diagnose_warns_about_weak_settings(change, warning):
+    events = []
+    snmp_arp.diagnose_snmp({"host": "", **change}, lambda msg, level="info", **kw: events.append((msg, level)))
+    assert any(level == "warn" and warning in msg for msg, level in events)

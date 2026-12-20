@@ -27,7 +27,7 @@ import yaml
 from fastapi import Body, Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 from . import auth
 from . import env_config, paths
@@ -784,7 +784,7 @@ class SophosConfig(BaseModel):
     ssh_host_key:       str  = ""
     # The ARP table (hosts with a fixed IP) over SNMPv3, read-only
     snmp_enabled:       bool = False
-    snmp_port:          int  = 161
+    snmp_port:          int  = Field(161, ge=1, le=65535)
     snmp_username:      str  = ""
     snmp_auth_protocol: Literal["SHA256", "SHA512", "MD5"] = "SHA256"
     snmp_auth_password: str  = ""

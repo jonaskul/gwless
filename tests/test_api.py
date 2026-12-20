@@ -315,6 +315,15 @@ def test_unknown_snmp_algorithm_is_refused(client, monkeypatch):
     assert client.post("/api/config", json=cfg).status_code == 422
 
 
+@pytest.mark.parametrize("port", [0, 65536])
+def test_snmp_port_out_of_range_is_refused(client, monkeypatch, port):
+    monkeypatch.setattr(main, "_save_config", lambda cfg: None)
+    cfg = client.get("/api/config").json()
+    del cfg["locked"]
+    cfg["sophos"]["snmp_port"] = port
+    assert client.post("/api/config", json=cfg).status_code == 422
+
+
 def test_snmp_passwords_come_from_the_environment(monkeypatch):
     import backend.env_config as env_config
     monkeypatch.setenv("GWLESS_SOPHOS_SNMP_AUTH_PASSWORD", "from-ansible-123")

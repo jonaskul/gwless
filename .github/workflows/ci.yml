@@ -33,7 +33,10 @@ jobs:
             requirements-dev.txt
 
       - name: Install dependencies
+        # snmpd: the net-snmp agent SFOS runs, for the SNMPv3 tests in
+        # tests/test_arp.py (they start their own on a free local port).
         run: |
+          sudo apt-get install -y --no-install-recommends snmpd
           python -m pip install --upgrade pip
           pip install -r requirements-dev.txt
 
@@ -41,6 +44,8 @@ jobs:
         # The suite needs no UniFi, Sophos or network, so a failure is a real
         # one. Failing tests are also listed as annotations on the run.
         shell: bash
+        env:
+          GWLESS_REQUIRE_SNMPD: "1"  # fail, not skip, without snmpd
         run: |
           set -o pipefail
           pytest -q -rf 2>&1 | tee pytest.out || {

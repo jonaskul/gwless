@@ -303,6 +303,13 @@ def diagnose_snmp(config: dict, log_fn: Callable[..., None]) -> None:
     log_fn(f"SNMPv3 to {host}:{config.get('snmp_port') or 161} as "
            f"{config.get('snmp_username') or '?'} ({config.get('snmp_auth_protocol') or 'SHA256'}"
            f"/{config.get('snmp_priv_protocol') or 'AES'})")
+    if (config.get("snmp_auth_protocol") or "SHA256").upper() == "MD5":
+        log_fn("MD5 is a weak authentication algorithm: SHA256 or SHA512 is better", "warn")
+    priv = (config.get("snmp_priv_protocol") or "AES").lower()
+    if priv == "none":
+        log_fn("No encryption: the ARP table (addresses and MACs) crosses the network in clear text", "warn")
+    elif priv == "des":
+        log_fn("DES is a weak encryption algorithm: AES is better", "warn")
     try:
         entries = asyncio.run(_fetch(config, lambda m: log_fn(m, "info")))
     except Exception as e:
