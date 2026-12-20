@@ -351,3 +351,66 @@ def test_clients_say_whether_leases_can_come_in(client):
     assert client.get("/api/clients").json()["syslog_enabled"] is False
     main.CONFIG["syslog"]["enabled"] = True
     assert client.get("/api/clients").json()["syslog_enabled"] is True
+
+
+# ---------------------------------------------------------------------------
+# UniFi and the Sophos XML API are read by the poll thread, never by a page
+# ---------------------------------------------------------------------------
+
+def test_pages_never_wait_for_unifi_or_sophos(client, monkeypatch):
+    import backend.sophos as sophos
+    import backend.unifi as unifi
+    monkeypatch.setattr(sophos, "fetch_dhcp_server_config", lambda cfg: pytest.fail("XML API in a request"))
+    monkeypatch.setattr(unifi, "UniFiClient", lambda cfg: pytest.fail("UniFi in a request"))
+    main.CONFIG["sophos"]["host"] = main.CONFIG["unifi"]["host"] = "10.0.0.1"
+    for cache in (main._cache_unifi, main._cache_sophos_cfg):
+        cache.get().timestamp -= 10_000  # long overdue
+    body = client.get("/api/clients").json()
+    assert [c["mac"] for c in body["clients"]] == ["aa:aa:aa:aa:aa:01"]
+    assert body["unifi_stale"] is True
+    for path in ("/api/stats", "/api/scopes", "/api/clients/aa:aa:aa:aa:aa:01"):
+        assert client.get(path).status_code == 200
+
+
+def test_poll_reads_unifi_and_keeps_old_data_on_failure(client, monkeypatch):
+    import backend.unifi as unifi
+
+    class Fake:
+        fail = False
+
+        def __init__(self, cfg):
+            assert cfg["host"] == "https://10.0.0.2:443"
+
+        def fetch_clients(self):
+            if Fake.fail:
+                raise RuntimeError("controller down")
+            return [{"mac": "bb:bb:bb:bb:bb:01", "ip": "10.2.91.9"}]
+
+        def fetch_ap_map(self):
+            return {}
+
+    monkeypatch.setattr(unifi, "UniFiClient", Fake)
+    monkeypatch.setattr(main, "_unifi_client", None)
+    main.CONFIG["unifi"]["host"] = "10.0.0.2"
+    main.refresh_unifi()
+    assert main._get_unifi_data()["clients"][0]["mac"] == "bb:bb:bb:bb:bb:01"
+    assert main._unifi_error is None and not main._cache_unifi.is_stale
+    Fake.fail = True
+    main.refresh_unifi()
+    assert main._get_unifi_data()["clients"][0]["mac"] == "bb:bb:bb:bb:bb:01"
+    assert main._unifi_error == "controller down" and main._cache_unifi.is_stale
+
+
+def test_poll_reads_the_xml_api(client, monkeypatch):
+    import backend.sophos as sophos
+    monkeypatch.setattr(sophos, "fetch_dhcp_server_config",
+                        lambda cfg: {"servers": SERVERS, "static_entries": [{"mac": "cc:cc:cc:cc:cc:01"}]})
+    main.CONFIG["sophos"]["host"] = "10.0.0.1"
+    main.refresh_sophos_config()
+    assert main._get_sophos_config()["static_entries"] == [{"mac": "cc:cc:cc:cc:cc:01"}]
+
+
+def test_no_host_means_no_data(client):
+    main.CONFIG["unifi"]["host"] = ""
+    main.refresh_unifi()
+    assert main._get_unifi_data() == {"clients": [], "ap_map": {}}

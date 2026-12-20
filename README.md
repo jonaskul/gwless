@@ -228,7 +228,7 @@ All settings can be managed from the **⚙ Settings** panel. Direct file referen
 | `password` | — | Sophos API password |
 | `api_password` | — | Optional separate WebAdmin API password — falls back to `password` |
 | `api_port` | `4444` | WebAdmin API port |
-| `poll_interval_config` | `300` | Seconds between XML API config refresh |
+| `poll_interval_config` | `300` | Seconds between XML API reads (in the background; pages never wait for them) |
 | `verify_ssl` | `false` | Verify Sophos TLS certificate |
 | `snmp_enabled` | `false` | Read the ARP table over SNMPv3 (hosts with a fixed IP) |
 | `snmp_port` | `161` | SNMP port |
@@ -247,7 +247,7 @@ All settings can be managed from the **⚙ Settings** panel. Direct file referen
 | `password` | — | UniFi password |
 | `port` | `443` | HTTPS port |
 | `site` | `default` | UniFi site name |
-| `poll_interval` | `30` | Seconds between UniFi client refresh |
+| `poll_interval` | `30` | Seconds between UniFi reads (in the background; pages never wait for them) |
 | `verify_ssl` | `false` | Verify UniFi TLS certificate |
 
 ### `syslog`

@@ -159,9 +159,26 @@ ARP_MAX_FAILURES = 3
 
 # Leases come from the syslog receiver; this keeps its last answer.
 LEASES_TTL_SECONDS = 60
+
+
+def _unifi_interval() -> int:
+    return max(5, int(CONFIG["unifi"].get("poll_interval", 30) or 30))
+
+
+def _sophos_cfg_interval() -> int:
+    return max(30, int(CONFIG["sophos"].get("poll_interval_config", 300) or 300))
+
+
+def _stale_after(interval: int) -> int:
+    """UniFi and the Sophos XML API are read by the poll thread, every
+    interval; their data counts as stale once a read is overdue (it failed,
+    or the source is slow), not as soon as an interval has passed."""
+    return 2 * interval + 15
+
+
 _cache_leases    = TTLCache(ttl=LEASES_TTL_SECONDS)
-_cache_sophos_cfg = TTLCache(ttl=CONFIG["sophos"].get("poll_interval_config", 300))
-_cache_unifi     = TTLCache(ttl=CONFIG["unifi"].get("poll_interval", 30))
+_cache_sophos_cfg = TTLCache(ttl=_stale_after(_sophos_cfg_interval()))
+_cache_unifi     = TTLCache(ttl=_stale_after(_unifi_interval()))
 _cache_arp       = TTLCache(ttl=ARP_POLL_SECONDS)
 
 _sophos_error: Optional[str] = None
@@ -170,6 +187,14 @@ _arp_failures: int = 0      # failed ARP reads in a row
 _arp_wakeup = threading.Event()  # set to read the ARP table now (settings saved, refresh)
 _arp_thread: Optional[threading.Thread] = None
 _unifi_error:  Optional[str] = None
+
+# The poll thread reads UniFi and the Sophos XML API, so a page never waits
+# for them (nor blocks every other request while it does).
+_poll_wakeup = threading.Event()      # set: read both sources now
+_poll_thread: Optional[threading.Thread] = None
+_poll_cond = threading.Condition()
+_poll_cycles = 0                       # finished poll rounds
+_polled_since_reset = False            # a round finished since start / settings saved
 
 _syslog_receiver: Optional[SyslogReceiver] = None
 
@@ -181,11 +206,14 @@ _unifi_client: Optional[Any] = None
 def _rebuild_caches() -> None:
     """Recreate caches with updated TTLs after config change."""
     global _cache_leases, _cache_sophos_cfg, _cache_unifi, _cache_arp, _unifi_client
+    global _polled_since_reset
     _cache_leases    = TTLCache(ttl=LEASES_TTL_SECONDS)
-    _cache_sophos_cfg = TTLCache(ttl=CONFIG["sophos"].get("poll_interval_config", 300))
-    _cache_unifi     = TTLCache(ttl=CONFIG["unifi"].get("poll_interval", 30))
+    _cache_sophos_cfg = TTLCache(ttl=_stale_after(_sophos_cfg_interval()))
+    _cache_unifi     = TTLCache(ttl=_stale_after(_unifi_interval()))
     _cache_arp       = TTLCache(ttl=ARP_POLL_SECONDS)
     _unifi_client    = None  # force re-auth on next fetch
+    _polled_since_reset = False
+    _poll_wakeup.set()
 
 
 def _start_syslog_if_enabled() -> None:
@@ -292,36 +320,35 @@ def _get_sophos_arp() -> list[dict]:
     return [{**e, "hostname": names.get(e["ip"], "")} for e in entries]
 
 
-def _get_sophos_config() -> dict:
+def refresh_sophos_config() -> None:
+    """Read the DHCP servers and reservations (XML API). Poll thread only."""
     global _sophos_error
-    entry = _cache_sophos_cfg.get()
-    if entry and not entry.stale:
-        return entry.data
+    if not (CONFIG["sophos"].get("host") or "").strip():
+        _cache_sophos_cfg.invalidate()
+        return
     try:
         from .sophos import fetch_dhcp_server_config
-        cfg_data = fetch_dhcp_server_config(CONFIG["sophos"])
-        _cache_sophos_cfg.set(cfg_data)
+        _cache_sophos_cfg.set(fetch_dhcp_server_config(CONFIG["sophos"]))
         _sophos_error = None
-        return cfg_data
     except Exception as e:
         _sophos_error = str(e)
         logger.error("Sophos XML API error: %s", e)
+        entry = _cache_sophos_cfg.get()
         if entry:
             entry.stale = True
-            return entry.data
-        return {"servers": [], "static_entries": []}
 
 
-def _get_unifi_data() -> dict:
+def refresh_unifi() -> None:
+    """Read the UniFi client list and APs. Poll thread only."""
     global _unifi_error, _unifi_client
-    entry = _cache_unifi.get()
-    if entry and not entry.stale:
-        return entry.data
+    unifi_cfg = CONFIG.get("unifi", {})
+    host = (unifi_cfg.get("host") or "").strip()
+    if not host:
+        _cache_unifi.invalidate()
+        return
     try:
         from .unifi import UniFiClient
-        unifi_cfg = CONFIG.get("unifi", {})
-        host = unifi_cfg.get("host", "")
-        if host and not host.startswith("http"):
+        if not host.startswith("http"):
             host = f"https://{host}:{unifi_cfg.get('port', 443)}"
         unifi_cfg = {**unifi_cfg, "host": host}
         # Reuse authenticated client; re-create on first call or after config change.
@@ -335,18 +362,87 @@ def _get_unifi_data() -> dict:
             _unifi_client = UniFiClient(unifi_cfg)
             clients = _unifi_client.fetch_clients()
             ap_map  = _unifi_client.fetch_ap_map()
-        data = {"clients": clients, "ap_map": ap_map}
-        _cache_unifi.set(data)
+        _cache_unifi.set({"clients": clients, "ap_map": ap_map})
         _unifi_error = None
-        return data
     except Exception as e:
         _unifi_error = str(e)
         _unifi_client = None  # force fresh login next time
         logger.error("UniFi error: %s", e)
+        entry = _cache_unifi.get()
         if entry:
             entry.stale = True
-            return entry.data
-        return {"clients": [], "ap_map": {}}
+
+
+def _poll_loop() -> None:
+    global _poll_cycles, _polled_since_reset
+    next_unifi = next_sophos = 0.0
+    while True:
+        forced = _poll_wakeup.is_set()
+        _poll_wakeup.clear()
+        now = time.monotonic()
+        if forced or now >= next_unifi:
+            try:
+                refresh_unifi()
+            except Exception:  # never let the thread die
+                logger.exception("UniFi poll failed")
+            next_unifi = time.monotonic() + _unifi_interval()
+        if forced or now >= next_sophos:
+            try:
+                refresh_sophos_config()
+            except Exception:
+                logger.exception("Sophos XML API poll failed")
+            next_sophos = time.monotonic() + _sophos_cfg_interval()
+        with _poll_cond:
+            _poll_cycles += 1
+            # A wakeup during this round (settings saved again) needs a round of its own.
+            if not _poll_wakeup.is_set():
+                _polled_since_reset = True
+            _poll_cond.notify_all()
+        _poll_wakeup.wait(max(0.0, min(next_unifi, next_sophos) - time.monotonic()))
+
+
+def _start_poll_thread() -> None:
+    global _poll_thread
+    if _poll_thread is not None and _poll_thread.is_alive():
+        return
+    _poll_thread = threading.Thread(target=_poll_loop, name="source-poll", daemon=True)
+    _poll_thread.start()
+
+
+def _wait_for_poll_round(timeout: float) -> None:
+    """Block until the poll thread finishes a round that started after now."""
+    with _poll_cond:
+        start = _poll_cycles
+        _poll_wakeup.set()
+        _poll_cond.wait_for(lambda: _poll_cycles > start, timeout)
+
+
+async def _await_first_poll(timeout: float = 20) -> None:
+    """
+    Right after start or a settings save the caches are empty: wait (without
+    holding up other requests) for the poll thread's first round, rather than
+    show an empty table until the next refresh. Otherwise return at once.
+    """
+    if _polled_since_reset or _poll_thread is None or not _poll_thread.is_alive():
+        return
+
+    def wait() -> None:
+        with _poll_cond:
+            _poll_cond.wait_for(lambda: _polled_since_reset, timeout)
+
+    await asyncio.to_thread(wait)
+
+
+def _get_sophos_config() -> dict:
+    """The DHCP servers and reservations as last read by the poll thread."""
+    entry = _cache_sophos_cfg.get()
+    return entry.data if entry else {"servers": [], "static_entries": []}
+
+
+def _get_unifi_data() -> dict:
+    """The UniFi clients and APs as last read by the poll thread."""
+    entry = _cache_unifi.get()
+    return entry.data if entry else {"clients": [], "ap_map": {}}
 
 
 def _get_merged_clients() -> list[dict]:
@@ -544,6 +640,7 @@ async def on_startup():
         "Gwless %s starting — config: sophos.host=%r unifi.host=%r",
         _read_version(), sophos_host, unifi_host,
     )
+    _start_poll_thread()
     _start_arp_thread()
     if CONFIG.get("app", {}).get("oui_update_on_start", True):
         ensure_oui_db()
@@ -572,6 +669,7 @@ async def health():
 
 @app.get("/api/stats")
 async def get_stats():
+    await _await_first_poll()
     clients    = _get_merged_clients()
     sophos_age = _cache_leases.age_seconds
     unifi_age  = _cache_unifi.age_seconds
@@ -609,6 +707,7 @@ async def get_clients(
     if status and status not in _VALID_STATUS:
         raise HTTPException(status_code=400, detail=f"Invalid status. Must be one of: {', '.join(sorted(_VALID_STATUS))}")
 
+    await _await_first_poll()
     clients = _get_merged_clients()
 
     if q:
@@ -641,6 +740,7 @@ async def get_clients(
 
 @app.get("/api/clients/{mac}")
 async def get_client(mac: str):
+    await _await_first_poll()
     normalized = normalize_mac(mac)
     for c in _get_merged_clients():
         if c.get("mac") == normalized:
@@ -650,6 +750,7 @@ async def get_client(mac: str):
 
 @app.get("/api/scopes")
 async def get_scopes():
+    await _await_first_poll()
     sophos_cfg = _get_sophos_config()
     leases = _get_sophos_leases()
     from .sophos import get_scopes_summary
@@ -672,11 +773,12 @@ async def get_scopes():
 
 @app.get("/api/refresh", dependencies=[Depends(_require_secret)])
 async def force_refresh():
-    _cache_leases.invalidate()
-    _cache_sophos_cfg.invalidate()
-    _cache_unifi.invalidate()
+    """Read UniFi and the Sophos XML API again now, and answer once done
+    (at most 20 s), so the page's next load shows fresh data."""
     _arp_wakeup.set()
-    return {"status": "caches_invalidated"}
+    if _poll_thread is not None and _poll_thread.is_alive():
+        await asyncio.to_thread(_wait_for_poll_round, 20)
+    return {"status": "refreshed"}
 
 
 @app.post("/api/oui/update", dependencies=[Depends(_require_secret)])
@@ -1094,6 +1196,12 @@ async def test_sophos_snmp_stream(body: Optional[SophosConfig] = None):
     return _make_sse_response(lambda log_fn: diagnose_snmp(cfg, log_fn))
 
 
+async def _refresh_after_change() -> None:
+    """Read the reservations again (poll thread) before the page reloads."""
+    if _poll_thread is not None and _poll_thread.is_alive():
+        await asyncio.to_thread(_wait_for_poll_round, 20)
+
+
 @app.post("/api/sophos/dhcp/reserve", dependencies=[Depends(_require_secret)])
 async def sophos_dhcp_reserve(body: ReservePayload):
     """Create a static DHCP reservation on the Sophos firewall."""
@@ -1107,7 +1215,7 @@ async def sophos_dhcp_reserve(body: ReservePayload):
         )
         if result.get("ok"):
             _cache_leases.invalidate()
-            _cache_sophos_cfg.invalidate()
+            await _refresh_after_change()
         return result
     except Exception as e:
         return {"ok": False, "message": str(e)}
@@ -1126,7 +1234,7 @@ async def sophos_dhcp_unreserve(body: UnreservePayload):
         )
         if result.get("ok"):
             _cache_leases.invalidate()
-            _cache_sophos_cfg.invalidate()
+            await _refresh_after_change()
         return result
     except Exception as e:
         return {"ok": False, "message": str(e)}
