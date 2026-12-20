@@ -45,6 +45,9 @@ def client(tmp_path, monkeypatch):
     main._cache_sophos_cfg.set({"servers": SERVERS, "static_entries": []})
     main._cache_unifi.set({"clients": [{"mac": "aa:aa:aa:aa:aa:01", "ip": "10.2.91.150"}],
                            "ap_map": {}})
+    main._cache_arp.invalidate()
+    main._arp_error = None
+    main._arp_failures = 0
     c = TestClient(main.app, headers=CSRF)
     assert c.post("/api/auth/login", json={"username": "admin", "password": PASSWORD}).status_code == 200
     yield c
@@ -235,3 +238,109 @@ def test_restoring_an_older_schema_is_migrated(client, tmp_path):
     assert client.patch("/api/device/aa:aa:aa:aa:aa:01/name", json={"name": "Kept"}).status_code == 200
     [c] = client.get("/api/clients").json()["clients"]
     assert c["custom_name"] == "Kept"
+
+
+def test_fixed_ip_host_from_the_arp_table(client, monkeypatch):
+    main.CONFIG["sophos"]["snmp_enabled"] = True
+    main._cache_arp.set([{"ip": "10.2.91.20", "mac": "00:15:5d:00:00:01",
+                          "device": "Port2.91", "vlan": 91, "fresh": True}])
+    monkeypatch.setattr(main.rdns, "names", lambda ips: {"10.2.91.20": "veeamrepo01"})
+    clients = client.get("/api/clients?q=veeamrepo").json()["clients"]
+    assert [(c["ip"], c["sophos"]["lease_type"], c["online"]) for c in clients] == \
+        [("10.2.91.20", "arp", True)]
+
+
+def test_requests_never_read_snmp(client, monkeypatch):
+    import backend.snmp_arp as snmp_arp
+    main.CONFIG["sophos"]["snmp_enabled"] = True
+    monkeypatch.setattr(snmp_arp, "fetch_arp_snmp", lambda cfg: pytest.fail("SNMP in a request"))
+    assert client.get("/api/clients").status_code == 200
+    assert client.get("/api/stats").status_code == 200
+
+
+def test_arp_failure_is_reported_and_old_table_dropped_after_three(client, monkeypatch):
+    import backend.snmp_arp as snmp_arp
+
+    def fail(cfg):
+        raise RuntimeError("SNMP: No SNMP response received before timeout")
+
+    main.CONFIG["sophos"]["snmp_enabled"] = True
+    main._cache_arp.set([{"ip": "10.2.91.20", "mac": "00:15:5d:00:00:01", "fresh": True}])
+    monkeypatch.setattr(snmp_arp, "fetch_arp_snmp", fail)
+    main.poll_arp_once()
+    body = client.get("/api/clients").json()
+    assert body["arp_error"] == "SNMP: No SNMP response received before timeout"
+    assert len(body["clients"]) == 2  # the last table is still shown
+    main.poll_arp_once()
+    main.poll_arp_once()
+    assert [c["mac"] for c in client.get("/api/clients").json()["clients"]] == ["aa:aa:aa:aa:aa:01"]
+
+
+def test_a_good_read_clears_the_error(client, monkeypatch):
+    import backend.snmp_arp as snmp_arp
+    main.CONFIG["sophos"]["snmp_enabled"] = True
+    main._arp_error, main._arp_failures = "old", 2
+    monkeypatch.setattr(snmp_arp, "fetch_arp_snmp", lambda cfg: [])
+    main.poll_arp_once()
+    assert (main._arp_error, main._arp_failures) == (None, 0)
+
+
+def test_no_arp_without_snmp(client, monkeypatch):
+    import backend.snmp_arp as snmp_arp
+    monkeypatch.setattr(snmp_arp, "fetch_arp_snmp", lambda cfg: pytest.fail("SNMP used"))
+    main._arp_error = "old"
+    main.poll_arp_once()
+    assert client.get("/api/clients").json()["arp_error"] is None
+
+
+def test_snmp_passwords_are_masked_and_kept(client, monkeypatch):
+    main.CONFIG["sophos"].update(snmp_enabled=True, snmp_username="gwless",
+                                 snmp_auth_password="auth-secret-123", snmp_priv_password="priv-secret-123")
+    monkeypatch.setattr(main, "_save_config", lambda cfg: None)
+    cfg = client.get("/api/config").json()
+    assert cfg["sophos"]["snmp_auth_password"] == main.MASKED_SENTINEL
+    assert cfg["sophos"]["snmp_priv_password"] == main.MASKED_SENTINEL
+    del cfg["locked"]
+    assert client.post("/api/config", json=cfg).status_code == 200
+    assert main.CONFIG["sophos"]["snmp_auth_password"] == "auth-secret-123"
+    assert main.CONFIG["sophos"]["snmp_priv_password"] == "priv-secret-123"
+
+
+def test_unknown_snmp_algorithm_is_refused(client, monkeypatch):
+    monkeypatch.setattr(main, "_save_config", lambda cfg: None)
+    cfg = client.get("/api/config").json()
+    del cfg["locked"]
+    cfg["sophos"]["snmp_auth_protocol"] = "SHA1"
+    assert client.post("/api/config", json=cfg).status_code == 422
+
+
+def test_old_ssh_settings_are_dropped_at_save(client, monkeypatch):
+    main.CONFIG["sophos"].update(ssh_enabled=True, ssh_port=22, ssh_host_key="ab12",
+                                 poll_interval_leases=60)
+    monkeypatch.setattr(main, "_save_config", lambda cfg: None)
+    cfg = client.get("/api/config").json()
+    del cfg["locked"]
+    assert client.post("/api/config", json=cfg).status_code == 200
+    assert not {"ssh_enabled", "ssh_port", "ssh_host_key", "poll_interval_leases"} & set(main.CONFIG["sophos"])
+
+
+def test_there_is_no_ssh_test(client):
+    assert client.post("/api/test/sophos-ssh/stream", json={}).status_code in (404, 405)
+
+
+@pytest.mark.parametrize("port", [0, 65536])
+def test_snmp_port_out_of_range_is_refused(client, monkeypatch, port):
+    monkeypatch.setattr(main, "_save_config", lambda cfg: None)
+    cfg = client.get("/api/config").json()
+    del cfg["locked"]
+    cfg["sophos"]["snmp_port"] = port
+    assert client.post("/api/config", json=cfg).status_code == 422
+
+
+def test_snmp_passwords_come_from_the_environment(monkeypatch):
+    import backend.env_config as env_config
+    monkeypatch.setenv("GWLESS_SOPHOS_SNMP_AUTH_PASSWORD", "from-ansible-123")
+    cfg = env_config.apply({"sophos": {"snmp_auth_password": "old"}})
+    assert cfg["sophos"]["snmp_auth_password"] == "from-ansible-123"
+    assert "snmp_auth_password" not in env_config.for_disk(cfg)["sophos"]
+    assert "sophos.snmp_auth_password" in env_config.locked_names()

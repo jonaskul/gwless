@@ -15,23 +15,25 @@ import os
 import secrets
 import signal
 import subprocess
+import threading
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 import yaml
 from fastapi import Body, Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, field_validator
+from pydantic import BaseModel, Field, field_validator
 
 from . import auth
 from . import env_config, paths
 from .cache import TTLCache
 from . import history
+from . import rdns
 from .history import init_db, record_seen, get_device, get_recent_events, set_custom_name, get_all_custom_names
 from .merger import merge_clients, normalize_mac
 from .oui import lookup as oui_lookup, ensure_oui_db, download_oui_db
@@ -102,10 +104,9 @@ CONFIG: dict = env_config.apply(_load_config())
 
 # Defaults for missing keys
 CONFIG.setdefault("sophos", {
-    "host": "", "ssh_port": 22, "api_port": 4444,
+    "host": "", "api_port": 4444,
     "username": "admin", "password": "", "api_password": "",
-    "verify_ssl": False, "poll_interval_leases": 60, "poll_interval_config": 300,
-    "ssh_host_key": "", "ssh_enabled": False,
+    "verify_ssl": False, "poll_interval_config": 300,
 })
 CONFIG.setdefault("unifi", {
     "host": "", "port": 443, "username": "", "password": "",
@@ -150,11 +151,24 @@ _ensure_login()
 # Caches
 # ---------------------------------------------------------------------------
 
-_cache_leases    = TTLCache(ttl=CONFIG["sophos"].get("poll_interval_leases", 60))
+# The firewall's ARP table is read over SNMPv3 this often, in a thread of its
+# own.
+ARP_POLL_SECONDS = 120
+# After this many failed reads in a row the last table is no longer served.
+ARP_MAX_FAILURES = 3
+
+# Leases come from the syslog receiver; this keeps its last answer.
+LEASES_TTL_SECONDS = 60
+_cache_leases    = TTLCache(ttl=LEASES_TTL_SECONDS)
 _cache_sophos_cfg = TTLCache(ttl=CONFIG["sophos"].get("poll_interval_config", 300))
 _cache_unifi     = TTLCache(ttl=CONFIG["unifi"].get("poll_interval", 30))
+_cache_arp       = TTLCache(ttl=ARP_POLL_SECONDS)
 
 _sophos_error: Optional[str] = None
+_arp_error:    Optional[str] = None
+_arp_failures: int = 0      # failed ARP reads in a row
+_arp_wakeup = threading.Event()  # set to read the ARP table now (settings saved, refresh)
+_arp_thread: Optional[threading.Thread] = None
 _unifi_error:  Optional[str] = None
 
 _syslog_receiver: Optional[SyslogReceiver] = None
@@ -166,10 +180,11 @@ _unifi_client: Optional[Any] = None
 
 def _rebuild_caches() -> None:
     """Recreate caches with updated TTLs after config change."""
-    global _cache_leases, _cache_sophos_cfg, _cache_unifi, _unifi_client
-    _cache_leases    = TTLCache(ttl=CONFIG["sophos"].get("poll_interval_leases", 60))
+    global _cache_leases, _cache_sophos_cfg, _cache_unifi, _cache_arp, _unifi_client
+    _cache_leases    = TTLCache(ttl=LEASES_TTL_SECONDS)
     _cache_sophos_cfg = TTLCache(ttl=CONFIG["sophos"].get("poll_interval_config", 300))
     _cache_unifi     = TTLCache(ttl=CONFIG["unifi"].get("poll_interval", 30))
+    _cache_arp       = TTLCache(ttl=ARP_POLL_SECONDS)
     _unifi_client    = None  # force re-auth on next fetch
 
 
@@ -196,48 +211,85 @@ _start_syslog_if_enabled()
 # ---------------------------------------------------------------------------
 
 def _get_sophos_leases() -> list[dict]:
+    """
+    Active leases, from the syslog receiver (the firewall's DHCP events).
+    Until it has heard any, the last leases it gave are shown as stale.
+    """
     global _sophos_error
 
-    # Prefer syslog when receiver is active and has data
     if _syslog_receiver is not None and CONFIG.get("syslog", {}).get("enabled", False):
         leases = _syslog_receiver.get_leases()
         if leases:
             _cache_leases.set(leases)
             _sophos_error = None
             return leases
-        # Receiver is enabled but no events received yet — fall through to SSH
 
-    entry = _cache_leases.get()
-    if entry and not entry.stale:
-        return entry.data
+    entry = _cache_leases.get()  # stale once older than LEASES_TTL_SECONDS
+    return entry.data if entry else []
 
-    if not CONFIG["sophos"].get("ssh_enabled", False):
-        # SSH disabled — return cached data if available, otherwise empty
-        if entry:
-            entry.stale = True
-            return entry.data
-        return []
 
+def _snmp_enabled() -> bool:
+    return bool(CONFIG["sophos"].get("snmp_enabled", False))
+
+
+def poll_arp_once() -> None:
+    """
+    Read the firewall's ARP table over SNMPv3 into _cache_arp. Runs in the
+    ARP thread, never in a request: with the firewall not answering, a read
+    waits for its timeouts.
+    """
+    global _arp_error, _arp_failures
+    if not _snmp_enabled():
+        _cache_arp.invalidate()
+        _arp_error = None
+        _arp_failures = 0
+        return
     try:
-        from .sophos import fetch_dhcp_leases_ssh
-
-        def _save_host_key(fingerprint: str) -> None:
-            CONFIG["sophos"]["ssh_host_key"] = fingerprint
-            _save_config(CONFIG)
-            logger.info("TOFU: SSH host key saved to config")
-
-        sophos_cfg = {**CONFIG["sophos"], "_save_host_key_cb": _save_host_key}
-        leases = fetch_dhcp_leases_ssh(sophos_cfg)
-        _cache_leases.set(leases)
-        _sophos_error = None
-        return leases
+        from . import snmp_arp
+        entries = snmp_arp.fetch_arp_snmp(dict(CONFIG["sophos"]))
     except Exception as e:
-        _sophos_error = str(e)
-        logger.error("Sophos SSH error: %s", e)
-        if entry:
-            entry.stale = True
-            return entry.data
+        _arp_error = str(e)
+        _arp_failures += 1
+        logger.error("Sophos SNMP (ARP table) error: %s", e)
+        # Old entries are served a few polls at most, not for ever.
+        if _arp_failures >= ARP_MAX_FAILURES:
+            _cache_arp.invalidate()
+        return
+    _cache_arp.set(entries)
+    _arp_error = None
+    _arp_failures = 0
+
+
+def _arp_loop() -> None:
+    while True:
+        try:
+            poll_arp_once()
+        except Exception:  # never let the thread die
+            logger.exception("ARP poll failed")
+        _arp_wakeup.wait(ARP_POLL_SECONDS)
+        _arp_wakeup.clear()
+
+
+def _start_arp_thread() -> None:
+    global _arp_thread
+    if _arp_thread is not None and _arp_thread.is_alive():
+        return
+    _arp_thread = threading.Thread(target=_arp_loop, name="arp-poll", daemon=True)
+    _arp_thread.start()
+
+
+def _get_sophos_arp() -> list[dict]:
+    """
+    The firewall's ARP table as last read by the ARP thread, with reverse DNS
+    names: how hosts with an address set on themselves are found. Needs SNMP
+    (off: nothing).
+    """
+    if not _snmp_enabled():
         return []
+    entry = _cache_arp.get()
+    entries = entry.data if entry else []
+    names = rdns.names([e["ip"] for e in entries])
+    return [{**e, "hostname": names.get(e["ip"], "")} for e in entries]
 
 
 def _get_sophos_config() -> dict:
@@ -308,6 +360,7 @@ def _get_merged_clients() -> list[dict]:
         unifi_clients=unifi_data.get("clients", []),
         unifi_aps=unifi_data.get("ap_map", {}),
         sophos_servers=sophos_cfg.get("servers", []),
+        sophos_arp=_get_sophos_arp(),
     )
 
     custom_names = get_all_custom_names()
@@ -324,6 +377,7 @@ def _get_merged_clients() -> list[dict]:
     cache_ts = max(
         _cache_leases.last_updated or 0,
         _cache_unifi.last_updated or 0,
+        _cache_arp.last_updated or 0,
     )
     if cache_ts > _history_last_ts:
         try:
@@ -490,6 +544,7 @@ async def on_startup():
         "Gwless %s starting — config: sophos.host=%r unifi.host=%r",
         _read_version(), sophos_host, unifi_host,
     )
+    _start_arp_thread()
     if CONFIG.get("app", {}).get("oui_update_on_start", True):
         ensure_oui_db()
 
@@ -534,6 +589,7 @@ async def get_stats():
         "unifi_last_updated":  _cache_unifi.last_updated,
         "sophos_error": _sophos_error,
         "unifi_error":  _unifi_error,
+        "arp_error":    _arp_error,
     }
 
 
@@ -577,6 +633,7 @@ async def get_clients(
         "unifi_stale":  _cache_unifi.is_stale,
         "sophos_age_seconds": round(_cache_leases.age_seconds, 1) if _cache_leases.age_seconds is not None else None,
         "unifi_age_seconds":  round(_cache_unifi.age_seconds,  1) if _cache_unifi.age_seconds  is not None else None,
+        "arp_error": _arp_error,
     }
 
 
@@ -616,6 +673,7 @@ async def force_refresh():
     _cache_leases.invalidate()
     _cache_sophos_cfg.invalidate()
     _cache_unifi.invalidate()
+    _arp_wakeup.set()
     return {"status": "caches_invalidated"}
 
 
@@ -661,6 +719,9 @@ def _masked_config() -> dict:
         cfg["sophos"]["password"] = MASKED
     if cfg.get("sophos", {}).get("api_password"):
         cfg["sophos"]["api_password"] = MASKED
+    for key in _SNMP_SECRETS:
+        if cfg.get("sophos", {}).get(key):
+            cfg["sophos"][key] = MASKED
     if cfg.get("unifi", {}).get("password"):
         cfg["unifi"]["password"] = MASKED
     if cfg.get("app", {}).get("secret"):
@@ -669,8 +730,6 @@ def _masked_config() -> dict:
     cfg.setdefault("app", {}).pop("auth_password_hash", None)
     cfg["app"].pop("session_key", None)
     cfg["app"]["auth_password"] = ""
-    # Never expose internal callback
-    cfg.get("sophos", {}).pop("_save_host_key_cb", None)
     # Set in code (environment, from Ansible): shown, but not changeable here.
     cfg["locked"] = env_config.locked_names()
     return cfg
@@ -684,16 +743,24 @@ async def get_config():
 
 class SophosConfig(BaseModel):
     host:               str  = ""
-    ssh_port:           int  = 22
     api_port:           int  = 4444
     username:           str  = "admin"
     password:           str  = ""
     api_password:       str  = ""   # kept for backwards compat; falls back to password
     verify_ssl:         bool = False
-    ssh_enabled:        bool = False
-    poll_interval_leases: int = 60
     poll_interval_config: int = 300
-    ssh_host_key:       str  = ""
+    # The ARP table (hosts with a fixed IP) over SNMPv3, read-only
+    snmp_enabled:       bool = False
+    snmp_port:          int  = Field(161, ge=1, le=65535)
+    snmp_username:      str  = ""
+    snmp_auth_protocol: Literal["SHA256", "SHA512", "MD5"] = "SHA256"
+    snmp_auth_password: str  = ""
+    snmp_priv_protocol: Literal["AES", "DES", "none"] = "AES"
+    snmp_priv_password: str  = ""
+
+
+# SNMPv3 passwords: masked for the page, kept when it sends the mask back.
+_SNMP_SECRETS = ("snmp_auth_password", "snmp_priv_password")
 
 
 class UniFiConfig(BaseModel):
@@ -788,6 +855,8 @@ async def save_config(payload: ConfigPayload, response: Response):
 
     new_cfg["sophos"]["password"]     = _keep_if_masked(new_cfg["sophos"]["password"],     "sophos", "password")
     new_cfg["sophos"]["api_password"] = _keep_if_masked(new_cfg["sophos"]["api_password"], "sophos", "api_password")
+    for key in _SNMP_SECRETS:
+        new_cfg["sophos"][key] = _keep_if_masked(new_cfg["sophos"][key], "sophos", key)
     new_cfg["unifi"]["password"]      = _keep_if_masked(new_cfg["unifi"]["password"],      "unifi",  "password")
     new_cfg["app"]["secret"]          = _keep_if_masked(new_cfg["app"]["secret"],          "app",    "secret")
 
@@ -808,8 +877,6 @@ async def save_config(payload: ConfigPayload, response: Response):
     if new_password:
         auth.set_password(new_cfg, new_password)
     auth.ensure_credentials(new_cfg)
-    # Preserve TOFU key — UI sends it back as-is (read-only field)
-    new_cfg["sophos"]["ssh_host_key"] = new_cfg["sophos"].get("ssh_host_key") or CONFIG.get("sophos", {}).get("ssh_host_key", "")
 
     env_config.apply(new_cfg)  # what is set in code stays as it is
     _save_config(new_cfg)
@@ -818,6 +885,7 @@ async def save_config(payload: ConfigPayload, response: Response):
     _unifi_error  = None
     _rebuild_caches()
     _start_syslog_if_enabled()
+    _arp_wakeup.set()  # read the ARP table again with the new settings
     if new_password:
         # The new password signed every session out; keep this one signed in.
         _set_session_cookie(response)
@@ -848,25 +916,13 @@ def _fill_saved_secrets(d: dict, section: str, keys: tuple[str, ...]) -> dict:
 def _resolve_sophos_cfg(body: Optional[SophosConfig]) -> dict:
     if body is None:
         return CONFIG["sophos"]
-    return _fill_saved_secrets(body.dict(), "sophos", ("password", "api_password"))
+    return _fill_saved_secrets(body.dict(), "sophos", ("password", "api_password", *_SNMP_SECRETS))
 
 
 def _resolve_unifi_cfg(body: Optional[UniFiConfig]) -> dict:
     if body is None:
         return CONFIG["unifi"]
     return _fill_saved_secrets(body.dict(), "unifi", ("password",))
-
-
-@app.post("/api/test/sophos-ssh", dependencies=[Depends(_require_secret)])
-async def test_sophos_ssh(body: Optional[SophosConfig] = None):
-    """Test Sophos SSH connectivity. Accepts inline config or uses saved config."""
-    cfg = _resolve_sophos_cfg(body)
-    try:
-        from .sophos import fetch_dhcp_leases_ssh
-        leases = fetch_dhcp_leases_ssh(cfg)
-        return {"ok": True, "message": f"Connected — {len(leases)} active lease(s) found"}
-    except Exception as e:
-        return {"ok": False, "message": str(e)}
 
 
 @app.post("/api/test/sophos-api", dependencies=[Depends(_require_secret)])
@@ -1022,18 +1078,18 @@ def _make_sse_response(sync_fn):
     )
 
 
-@app.post("/api/test/sophos-ssh/stream", dependencies=[Depends(_require_secret)])
-async def test_sophos_ssh_stream(body: Optional[SophosConfig] = None):
-    from .sophos import diagnose_ssh
-    cfg = _resolve_sophos_cfg(body)
-    return _make_sse_response(lambda log_fn: diagnose_ssh(cfg, log_fn))
-
-
 @app.post("/api/test/sophos-api/stream", dependencies=[Depends(_require_secret)])
 async def test_sophos_api_stream(body: Optional[SophosConfig] = None):
     from .sophos import diagnose_api
     cfg = _resolve_sophos_cfg(body)
     return _make_sse_response(lambda log_fn: diagnose_api(cfg, log_fn))
+
+
+@app.post("/api/test/sophos-snmp/stream", dependencies=[Depends(_require_secret)])
+async def test_sophos_snmp_stream(body: Optional[SophosConfig] = None):
+    from .snmp_arp import diagnose_snmp
+    cfg = _resolve_sophos_cfg(body)
+    return _make_sse_response(lambda log_fn: diagnose_snmp(cfg, log_fn))
 
 
 @app.post("/api/sophos/dhcp/reserve", dependencies=[Depends(_require_secret)])
@@ -1093,6 +1149,7 @@ async def test_unifi_stream(body: Optional[UniFiConfig] = None):
 # from the running config by a "keep passwords" restore.
 _SECRET_KEYS = [
     ("sophos", "password"), ("sophos", "api_password"), ("unifi", "password"),
+    ("sophos", "snmp_auth_password"), ("sophos", "snmp_priv_password"),
     ("app", "secret"), ("app", "auth_password_hash"), ("app", "session_key"),
 ]
 # The dashboard login: a restore never changes it, so restoring an old or

@@ -37,6 +37,11 @@ gwless_sophos:
   host: ""
   username: ""
   password: ""
+  # The SNMPv3 user that reads the ARP table (hosts with a fixed IP). It is
+  # turned on, and its algorithms chosen, on the page.
+  snmp_username: ""
+  snmp_auth_password: ""
+  snmp_priv_password: ""
 gwless_unifi:
   host: ""
   username: ""
