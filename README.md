@@ -204,7 +204,7 @@ A host with its address set on itself (no DHCP lease, no reservation) never show
 - **What is read:** the standard IP-MIB neighbour table (`ipNetToPhysicalTable`, with each entry's state; `ipNetToMediaTable` if the agent has no state table) and interface names (`ifDescr`) for the VLAN. A host whose entry is reachable, delay or probe counts as online; a stale entry lists the host without making it online.
 - Only private (RFC 1918) addresses are kept, so if the XGS's WAN port has a private address, the router on that side is listed too.
 - The table is read in a thread of its own, never while a page waits. A failed read is shown as an amber alert; after 3 failed reads in a row the last table is no longer shown.
-- A host's name is the PTR record of its address (looked up from the gwless container's DNS servers): add one in DNS, or give the host a display name in the dashboard.
+- A host's name is the PTR record of its address (looked up from the gwless container's DNS servers), and failing that its NetBIOS name (Windows hosts answer on UDP 137, like `nbtstat -A`). Add a PTR record in DNS, or give the host a display name in the dashboard. A missing name is looked up again after 10 minutes, a found one after an hour.
 
 On the Sophos (SFOS 22):
 

@@ -1,3 +1,8 @@
+## v0.7.0 — 2026-12-20
+
+- feat: hosts with a fixed IP and no PTR record are asked for their NetBIOS name (UDP 137, like `nbtstat -A`), which Windows hosts give. A connected socket, so only the host itself can answer. A DHCP hostname or PTR record still wins.
+- fix: a host without a name is looked up again after 10 minutes instead of an hour, so a PTR record added in DNS shows up soon.
+
 ## v0.6.2 — 2026-12-20
 
 - fix: settings saved while UniFi or the XML API was being read could leave gwless using the old UniFi login (and site) until a restart, and that round's old data went into the new cache. A round now notes the settings it started with and drops its result and its login if they changed meanwhile.
